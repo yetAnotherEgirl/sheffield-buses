@@ -1,0 +1,63 @@
+name: Build timetable
+
+on:
+  schedule:
+    - cron: "30 6 * * 0"   # Sundays 06:30 UTC (BODS refreshes its GTFS around 05:45)
+  workflow_dispatch:
+
+permissions:
+  contents: write          # needed to publish the release asset
+
+concurrency:
+  group: build-timetable
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: timetable-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+
+      - run: pip install -r pipeline/requirements.txt
+
+      - name: Download open data
+        run: |
+          mkdir -p input
+          curl -fsSL --retry 3 -o input/yorkshire.zip \
+            "https://data.bus-data.dft.gov.uk/timetable/download/gtfs-file/yorkshire/"
+          curl -fsSL --retry 3 -o input/naptan.csv \
+            "https://naptan.api.dft.gov.uk/v1/access-nodes?dataFormat=csv&atcoAreaCodes=370"
+
+      - name: Build database
+        run: |
+          mkdir -p build
+          python pipeline/build_db.py --gtfs input/yorkshire.zip --naptan input/naptan.csv \
+            --out build/sheffield.sqlite --meta-out build/meta.json
+
+      - name: Test database
+        run: TIMETABLE_DB=build/sheffield.sqlite pytest -q -s pipeline/tests
+
+      - name: Compress and sign
+        env:
+          DB_SIGNING_KEY: ${{ secrets.DB_SIGNING_KEY }}
+        run: |
+          gzip -9 -n build/sheffield.sqlite
+          python pipeline/sign.py sign build/sheffield.sqlite.gz --meta build/meta.json --out-dir dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --title "Timetable database" --latest=false \
+              --notes "Built automatically every week from the Bus Open Data Service. The app downloads these files."
+          gh release upload "$RELEASE_TAG" dist/* --clobber
