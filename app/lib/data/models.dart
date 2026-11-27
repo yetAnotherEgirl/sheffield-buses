@@ -53,6 +53,30 @@ class RouteInfo {
   int get hashCode => id.hashCode;
 }
 
+/// A route plus its most common destinations, for search results.
+class RouteSummary {
+  const RouteSummary(this.route, this.headsigns);
+  final RouteInfo route;
+  final List<String> headsigns;
+}
+
+/// One direction of a route: its stops in order and the line it follows.
+class RouteVariant {
+  const RouteVariant({
+    required this.route,
+    required this.direction,
+    required this.headsign,
+    required this.stops,
+    required this.shape,
+  });
+
+  final RouteInfo route;
+  final int? direction;
+  final String headsign;
+  final List<Stop> stops;
+  final List<LatLng> shape;
+}
+
 /// One scheduled call of a trip at a stop.
 class Departure {
   const Departure({
@@ -67,6 +91,7 @@ class Departure {
     required this.tripStart,
     this.vjCode,
     this.block,
+    this.originAtco,
   });
 
   final int tripId;
@@ -86,6 +111,9 @@ class Departure {
   final DateTime tripStart;
   final String? vjCode;
   final int? block;
+
+  /// Stop code where the trip starts; live feeds report it as OriginRef.
+  final String? originAtco;
 }
 
 /// Everything needed to place a vehicle along a trip and estimate arrivals.

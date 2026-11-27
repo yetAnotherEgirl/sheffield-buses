@@ -45,6 +45,70 @@ class TimetableDb {
     return rows.map(Stop.fromRow).toList();
   }
 
+  /// Routes whose number starts with [text] ("5" finds 5, 52, 52A...), exact
+  /// matches first. Only routes that serve the app's area.
+  Future<List<RouteSummary>> searchRoutes(String text, {int limit = 12}) async {
+    final q = text.trim().replaceAll(RegExp(r'[%_\s]'), '').toUpperCase();
+    if (q.isEmpty) return const [];
+    final rows = await _db.rawQuery('''
+      SELECT r.id, r.short_name, a.noc FROM routes r JOIN agencies a ON a.id = r.agency_id
+      WHERE upper(r.short_name) LIKE ? AND EXISTS (
+        SELECT 1 FROM route_stops rs JOIN stops s ON s.id = rs.stop_id
+        WHERE rs.route_id = r.id AND s.in_area = 1)''', ['$q%']);
+    final routes = rows
+        .map((r) => RouteInfo(
+            id: r['id'] as int, shortName: r['short_name'] as String, noc: r['noc'] as String))
+        .toList()
+      ..sort((a, b) {
+        final ea = a.shortName.toUpperCase() == q, eb = b.shortName.toUpperCase() == q;
+        if (ea != eb) return ea ? -1 : 1;
+        return compareRouteNames(a.shortName, b.shortName);
+      });
+    final out = <RouteSummary>[];
+    for (final r in routes.take(limit)) {
+      final heads = await _db.rawQuery('''
+        SELECT t.headsign, count(*) AS n FROM trips t JOIN patterns p ON p.id = t.pattern_id
+        WHERE p.route_id = ? AND t.headsign != '' GROUP BY t.headsign ORDER BY n DESC LIMIT 2''', [r.id]);
+      out.add(RouteSummary(r, heads.map((h) => h['headsign'] as String).toList()));
+    }
+    return out;
+  }
+
+  /// The main variant of [route] in each direction: the stop sequence and
+  /// shape used by the most trips.
+  Future<List<RouteVariant>> routeVariants(RouteInfo route) async {
+    final patterns = await _db.rawQuery('''
+      SELECT p.id, p.direction, p.shape_id, count(t.id) AS n FROM patterns p
+      JOIN trips t ON t.pattern_id = p.id
+      WHERE p.route_id = ? GROUP BY p.id ORDER BY n DESC''', [route.id]);
+    final seenDirections = <Object?>{};
+    final out = <RouteVariant>[];
+    for (final p in patterns) {
+      if (!seenDirections.add(p['direction'])) continue;
+      final pid = p['id'] as int;
+      final stops = await _db.rawQuery('''
+        SELECT s.* FROM pattern_stops ps JOIN stops s ON s.id = ps.stop_id
+        WHERE ps.pattern_id = ? ORDER BY ps.idx''', [pid]);
+      final head = await _db.rawQuery('''
+        SELECT headsign, count(*) AS n FROM trips WHERE pattern_id = ?
+        GROUP BY headsign ORDER BY n DESC LIMIT 1''', [pid]);
+      final shapeId = p['shape_id'] as int?;
+      final stopList = stops.map(Stop.fromRow).toList();
+      out.add(RouteVariant(
+        route: route,
+        direction: p['direction'] as int?,
+        headsign: head.isEmpty || (head.first['headsign'] as String).isEmpty
+            ? stopList.last.name
+            : head.first['headsign'] as String,
+        stops: stopList,
+        shape: shapeId == null
+            ? stopList.map((s) => s.point).toList()
+            : (_shapeCache[shapeId] ??= await _loadShape(shapeId)),
+      ));
+    }
+    return out;
+  }
+
   Future<List<RouteInfo>> routesForStop(int stopId) async {
     final rows = await _db.rawQuery('''
       SELECT r.id, r.short_name, a.noc FROM route_stops rs
@@ -71,32 +135,82 @@ class TimetableDb {
       // ?1 stop, ?2 date, ?3 weekday bit (Monday = 0), ?4..?5 time window
       final rows = await _db.rawQuery(
           _departuresSql, [stopId, yyyymmdd(serviceDay), serviceDay.weekday - 1, start, end]);
-      for (final r in rows) {
-        final route = RouteInfo(
-            id: r['route_id'] as int, shortName: r['short_name'] as String, noc: r['noc'] as String);
-        out.add(Departure(
-          tripId: r['trip_id'] as int,
-          route: route,
-          headsign: r['headsign'] as String,
-          scheduled: atServiceTime(serviceDay, r['dep'] as int),
-          serviceDay: serviceDay,
-          stopIndex: r['idx'] as int,
-          patternId: r['pattern_id'] as int,
-          direction: r['direction'] as int?,
-          tripStart: atServiceTime(serviceDay, r['start_time'] as int),
-          vjCode: r['vj_code'] as String?,
-          block: r['block'] as int?,
-        ));
-      }
+      out.addAll(rows.map((r) => _departure(r, serviceDay)));
     }
     out.sort((a, b) => a.scheduled.compareTo(b.scheduled));
     return out;
   }
 
+  static Departure _departure(Map<String, Object?> r, DateTime serviceDay) => Departure(
+        tripId: r['trip_id'] as int,
+        route: RouteInfo(id: r['route_id'] as int, shortName: r['short_name'] as String, noc: r['noc'] as String),
+        headsign: r['headsign'] as String,
+        scheduled: atServiceTime(serviceDay, r['dep'] as int),
+        serviceDay: serviceDay,
+        stopIndex: r['idx'] as int,
+        patternId: r['pattern_id'] as int,
+        direction: r['direction'] as int?,
+        tripStart: atServiceTime(serviceDay, r['start_time'] as int),
+        vjCode: r['vj_code'] as String?,
+        block: r['block'] as int?,
+        originAtco: r['origin_atco'] as String?,
+      );
+
+  /// The trip the same bus works just before [d] (same block, same operator,
+  /// same service day), as a departure from its last stop; null if none.
+  Future<Departure?> previousInBlock(Departure d) async {
+    final block = d.block;
+    if (block == null) return null;
+    final day = d.serviceDay;
+    final rows = await _db.rawQuery(_previousSql,
+        [block, yyyymmdd(day), day.weekday - 1, d.route.noc, secondsSince(day, d.tripStart)]);
+    return rows.isEmpty ? null : _departure(rows.first, day);
+  }
+
+  static const _previousSql = '''
+    SELECT t.id AS trip_id, t.pattern_id, t.headsign, t.start_time, t.vj_code, t.block,
+           p.direction, ps.idx, r.id AS route_id, r.short_name, a.noc,
+           t.start_time + o.dep AS dep,
+           (SELECT s0.atco FROM pattern_stops p0 JOIN stops s0 ON s0.id = p0.stop_id
+            WHERE p0.pattern_id = t.pattern_id AND p0.idx = 0) AS origin_atco
+    FROM trips t
+    JOIN patterns p ON p.id = t.pattern_id
+    JOIN routes r ON r.id = p.route_id
+    JOIN agencies a ON a.id = r.agency_id
+    JOIN pattern_stops ps ON ps.pattern_id = t.pattern_id
+      AND ps.idx = (SELECT max(idx) FROM pattern_stops WHERE pattern_id = t.pattern_id)
+    JOIN timing_offsets o ON o.timing_id = t.timing_id AND o.idx = ps.idx
+    JOIN services sv ON sv.id = t.service_id
+    LEFT JOIN service_exceptions e ON e.service_id = sv.id AND e.date = ?2
+    WHERE t.block = ?1 AND a.noc = ?4 AND t.start_time < ?5
+      AND (e.type = 1 OR (e.type IS NULL AND (sv.days & (1 << ?3)) != 0
+           AND ?2 BETWEEN sv.start_date AND sv.end_date))
+    ORDER BY t.start_time DESC LIMIT 1''';
+
+  /// Box around every stop of the given patterns.
+  Future<({double south, double west, double north, double east})?> patternBounds(Iterable<int> patternIds) async {
+    final ids = patternIds.toSet().toList();
+    if (ids.isEmpty) return null;
+    final rows = await _db.rawQuery('''
+      SELECT min(s.lat) AS s, min(s.lon) AS w, max(s.lat) AS n, max(s.lon) AS e
+      FROM pattern_stops ps JOIN stops s ON s.id = ps.stop_id
+      WHERE ps.pattern_id IN (${List.filled(ids.length, '?').join(',')})''', ids);
+    final r = rows.first;
+    if (r['s'] == null) return null;
+    return (
+      south: (r['s'] as num).toDouble(),
+      west: (r['w'] as num).toDouble(),
+      north: (r['n'] as num).toDouble(),
+      east: (r['e'] as num).toDouble(),
+    );
+  }
+
   static const _departuresSql = '''
     SELECT t.id AS trip_id, t.pattern_id, t.headsign, t.start_time, t.vj_code, t.block,
            p.direction, ps.idx, r.id AS route_id, r.short_name, a.noc,
-           t.start_time + o.dep AS dep
+           t.start_time + o.dep AS dep,
+           (SELECT s0.atco FROM pattern_stops p0 JOIN stops s0 ON s0.id = p0.stop_id
+            WHERE p0.pattern_id = ps.pattern_id AND p0.idx = 0) AS origin_atco
     FROM pattern_stops ps
     JOIN patterns p ON p.id = ps.pattern_id
     JOIN routes r ON r.id = p.route_id

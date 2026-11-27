@@ -16,12 +16,16 @@ class StopSheet extends StatefulWidget {
     required this.stop,
     required this.onClose,
     required this.onLiveVehicles,
+    required this.onHighlightRoutes,
   });
 
   final AppState app;
   final Stop stop;
   final VoidCallback onClose;
   final ValueChanged<List<LiveEstimate>> onLiveVehicles;
+
+  /// Called with the routes the user has picked, to draw them on the map.
+  final ValueChanged<Set<RouteInfo>> onHighlightRoutes;
 
   @override
   State<StopSheet> createState() => _StopSheetState();
@@ -57,7 +61,7 @@ class _StopSheetState extends State<StopSheet> {
     if (old.stop.id != widget.stop.id || old.app.bods != widget.app.bods || old.app.db != widget.app.db) {
       _board.removeListener(_onBoard);
       _board.dispose();
-      _routeFilter.clear();
+      _routeFilter.clear(); // the map clears its highlight when the stop changes
       _createBoard();
     }
   }
@@ -122,7 +126,14 @@ class _StopSheetState extends State<StopSheet> {
                 SliverList.separated(
                   itemCount: rows.length,
                   separatorBuilder: (_, _) => const Divider(height: 1, indent: 16, endIndent: 16),
-                  itemBuilder: (_, i) => _DepartureTile(row: rows[i], now: now),
+                  itemBuilder: (_, i) {
+                    final route = rows[i].departure.route;
+                    return _DepartureTile(
+                      row: rows[i],
+                      now: now,
+                      onTap: () => _toggleRoute(route, !_routeFilter.contains(route.id)),
+                    );
+                  },
                 ),
               const SliverToBoxAdapter(child: SizedBox(height: 24)),
             ],
@@ -179,14 +190,27 @@ class _StopSheetState extends State<StopSheet> {
               selected: _routeFilter.contains(r.id),
               showCheckmark: false,
               side: BorderSide(color: operatorColor(r.noc), width: 1.5),
-              selectedColor: operatorColor(r.noc).withValues(alpha: 0.2),
-              labelStyle: TextStyle(fontWeight: FontWeight.bold, color: operatorColor(r.noc)),
+              // Selected: solid operator colour, so it's obvious which routes are on the map.
+              selectedColor: operatorColor(r.noc),
+              labelStyle: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: _routeFilter.contains(r.id) ? Colors.white : operatorColor(r.noc),
+              ),
               visualDensity: VisualDensity.compact,
-              onSelected: (on) => setState(() => on ? _routeFilter.add(r.id) : _routeFilter.remove(r.id)),
+              onSelected: (on) => _toggleRoute(r, on),
             ),
         ],
       ),
     );
+  }
+
+  /// Picks or unpicks a route: filters the list and highlights it on the map.
+  void _toggleRoute(RouteInfo r, bool on) {
+    setState(() => on ? _routeFilter.add(r.id) : _routeFilter.remove(r.id));
+    widget.onHighlightRoutes({
+      for (final route in _board.routes)
+        if (_routeFilter.contains(route.id)) route,
+    });
   }
 
   Widget _status(ThemeData theme, DateTime now) {
@@ -212,10 +236,11 @@ class _StopSheetState extends State<StopSheet> {
 }
 
 class _DepartureTile extends StatelessWidget {
-  const _DepartureTile({required this.row, required this.now});
+  const _DepartureTile({required this.row, required this.now, required this.onTap});
 
   final BoardRow row;
   final DateTime now;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -223,20 +248,26 @@ class _DepartureTile extends StatelessWidget {
     final d = row.departure;
     final live = row.live;
     final late = live == null ? 0 : live.delay.inMinutes;
+    final chained = live?.matchedBy == MatchKind.previousTrip;
     final sub = live == null
         ? 'Scheduled'
-        : late >= 2
+        : chained
+            ? late >= 2
+                ? 'Bus finishing its last trip · ${formatClock(d.scheduled)}, $late min late'
+                : 'Bus finishing its last trip · on time'
+            : late >= 2
             ? 'Live · ${formatClock(d.scheduled)}, $late min late'
             : late <= -2
                 ? 'Live · ${formatClock(d.scheduled)}, ${-late} min early'
                 : 'Live · on time';
     return ListTile(
+      onTap: onTap,
       leading: RouteBadge(name: d.route.shortName, noc: d.route.noc),
       title: Text(d.headsign.isEmpty ? operatorName(d.route.noc) : d.headsign,
           maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(sub),
       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-        if (live != null) Icon(Icons.sensors, size: 16, color: theme.colorScheme.primary),
+        if (live != null) Icon(chained ? Icons.update : Icons.sensors, size: 16, color: theme.colorScheme.primary),
         const SizedBox(width: 4),
         Text(formatWhen(row.time, now),
             style: theme.textTheme.titleMedium?.copyWith(

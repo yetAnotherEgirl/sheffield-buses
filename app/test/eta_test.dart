@@ -29,6 +29,7 @@ Departure dep({int stopIndex = 3, String? vj = '1043'}) => Departure(
       direction: 0,
       tripStart: start,
       vjCode: vj,
+      originAtco: '370023697',
     );
 
 VehiclePosition bus(double along, DateTime at, {String line = '52A', String op = 'FSYO', String? code}) =>
@@ -39,6 +40,7 @@ VehiclePosition bus(double along, DateTime at, {String line = '52A', String op =
       publishedLineName: line,
       journeyCode: code,
       originAimedDeparture: start,
+      originRef: '370023697',
     );
 
 void main() {
@@ -47,6 +49,17 @@ void main() {
     expect(identityMatch(dep(), bus(0, start, op: 'SYRK')), isNull);
     expect(identityMatch(dep(), bus(0, start, code: '1043')), MatchKind.journeyCode);
     expect(identityMatch(dep(), bus(0, start)), MatchKind.originTime);
+  });
+
+  test('origin time and origin stop must both agree', () {
+    final wrongStop = VehiclePosition(
+        recordedAt: start, position: shape.first, operatorRef: 'FSYO', publishedLineName: '52A',
+        originAimedDeparture: start, originRef: '370099999');
+    expect(identityMatch(dep(), wrongStop), isNull);
+    final wrongTime = VehiclePosition(
+        recordedAt: start, position: shape.first, operatorRef: 'FSYO', publishedLineName: '52A',
+        originAimedDeparture: start.add(const Duration(minutes: 5)), originRef: '370023697');
+    expect(identityMatch(dep(), wrongTime), isNull);
   });
 
   test('on-time bus gives scheduled time', () {
@@ -97,5 +110,21 @@ void main() {
     for (final off in [0.0, 60.0, 200.0, 333.0, 480.0]) {
       expect(scheduledOffsetAt(geom, scheduledAlongAt(geom, off)), closeTo(off, 1e-6));
     }
+  });
+
+  group('bus still on its previous trip', () {
+    final now = start.subtract(const Duration(minutes: 5));
+    final v = bus(0, now);
+    test('finishing in time leaves the trip on schedule', () {
+      final e = chainedEstimate(dep(), v, start.subtract(const Duration(minutes: 3)), now);
+      expect(e.expected, dep().scheduled);
+      expect(e.delay, Duration.zero);
+      expect(e.matchedBy, MatchKind.previousTrip);
+    });
+    test('finishing late carries the lateness on, after turning round', () {
+      final e = chainedEstimate(dep(), v, start.add(const Duration(minutes: 6)), now);
+      expect(e.delay, const Duration(minutes: 7));
+      expect(e.expected, dep().scheduled.add(const Duration(minutes: 7)));
+    });
   });
 }

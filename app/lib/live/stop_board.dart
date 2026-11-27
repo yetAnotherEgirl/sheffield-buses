@@ -45,6 +45,13 @@ class StopBoard extends ChangeNotifier {
 
   List<Departure> _departures = const [];
   Map<int, EtaResult> _results = const {};
+
+  /// Estimates for trips whose bus is still on its previous trip.
+  Map<int, LiveEstimate> _chained = const {};
+
+  /// Previous trip of the same bus, per trip id (null: none, or not useful).
+  final Map<int, Departure?> _previous = {};
+  ({double south, double west, double north, double east})? _stopBounds;
   ({double south, double west, double north, double east})? _bounds;
   Timer? _timer;
   bool _paused = false;
@@ -54,7 +61,7 @@ class StopBoard extends ChangeNotifier {
 
   Future<void> start() async {
     routes = await db.routesForStop(stop.id);
-    _bounds = await db.upstreamBounds(stop.id);
+    _stopBounds = _bounds = await db.upstreamBounds(stop.id);
     await _loadTimetable();
     loaded = true;
     _notify();
@@ -91,7 +98,36 @@ class StopBoard extends ChangeNotifier {
     _departures = await db.departures(
         stop.id, now.subtract(const Duration(minutes: 30)), departuresWindow + const Duration(minutes: 30));
     _lastTimetableLoad = now;
+    await _loadPrevious(now);
     _rebuildRows();
+  }
+
+  /// Looks up the previous trip of each upcoming trip's bus, and widens the
+  /// area polled to take in where those buses are now.
+  Future<void> _loadPrevious(DateTime now) async {
+    var added = false;
+    for (final d in _departures) {
+      if (_previous.containsKey(d.tripId)) continue;
+      // Only worth it while the bus could still be busy on the trip before.
+      if (d.tripStart.isBefore(now.subtract(const Duration(minutes: 30)))) continue;
+      _previous[d.tripId] = await db.previousInBlock(d);
+      added = true;
+    }
+    if (!added) return;
+    final prevPatterns = {
+      for (final d in _departures)
+        if (_previous[d.tripId] case final p?) p.patternId,
+    };
+    final extra = await db.patternBounds(prevPatterns);
+    final b = _stopBounds;
+    _bounds = b == null || extra == null
+        ? b ?? extra
+        : (
+            south: b.south < extra.south ? b.south : extra.south,
+            west: b.west < extra.west ? b.west : extra.west,
+            north: b.north > extra.north ? b.north : extra.north,
+            east: b.east > extra.east ? b.east : extra.east,
+          );
   }
 
   /// Fetches live positions and recomputes the board.
@@ -111,6 +147,7 @@ class StopBoard extends ChangeNotifier {
           .where((v) => now.difference(v.recordedAt.toLocal()) <= maxPositionAge)
           .toList();
       _results = await _match(fresh, now);
+      _chained = await _chain(fresh, now);
       liveStatus = LiveStatus.ok;
       liveError = null;
       lastLiveUpdate = now;
@@ -159,6 +196,35 @@ class StopBoard extends ChangeNotifier {
     return out;
   }
 
+  /// For trips with no bus of their own yet: if the bus that will work it is
+  /// still on its previous trip, start this one when that bus can.
+  Future<Map<int, LiveEstimate>> _chain(List<VehiclePosition> vehicles, DateTime now) async {
+    final out = <int, LiveEstimate>{};
+    for (final d in _departures) {
+      if (_results.containsKey(d.tripId)) continue;
+      final p = _previous[d.tripId];
+      if (p == null) continue;
+      for (final v in vehicles) {
+        final kind = identityMatch(p, v);
+        if (kind == null || kind == MatchKind.position) continue; // must really be that trip
+        final geom = await db.tripGeometry(p.tripId);
+        if (geom == null) break;
+        final DateTime end;
+        switch (estimate(p, geom, v, kind, now)) {
+          case EtaLive(:final estimate):
+            end = estimate.expected;
+          case EtaDeparted():
+            end = now; // finished; waiting to set off again
+          default:
+            continue;
+        }
+        out[d.tripId] = chainedEstimate(d, v, end, now);
+        break;
+      }
+    }
+    return out;
+  }
+
   void _rebuildRows() {
     final now = _clock();
     final out = <BoardRow>[];
@@ -166,11 +232,12 @@ class StopBoard extends ChangeNotifier {
     for (final d in _departures) {
       final r = _results[d.tripId];
       if (r is EtaDeparted) continue;
-      final est = r is EtaLive ? r.estimate : null;
+      final est = r is EtaLive ? r.estimate : (r == null ? _chained[d.tripId] : null);
       if (est == null && d.scheduled.isBefore(now.subtract(const Duration(minutes: 2)))) continue;
       if (d.scheduled.isAfter(now.add(departuresWindow)) && est == null) continue;
       out.add(BoardRow(d, est));
-      if (est != null) live.add(est);
+      // Buses still on another trip are elsewhere: keep them off this stop's map.
+      if (est != null && est.matchedBy != MatchKind.previousTrip) live.add(est);
     }
     out.sort((a, b) => a.time.compareTo(b.time));
     rows = out;

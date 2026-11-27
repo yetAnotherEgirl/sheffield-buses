@@ -58,6 +58,49 @@ void main() {
     }
   }, skip: skip);
 
+  test('route search finds both operators\' 25 and puts exact matches first', () async {
+    final results = await db.searchRoutes('25');
+    expect(results, isNotEmpty);
+    final exact = results.takeWhile((r) => r.route.shortName == '25').toList();
+    expect(exact.map((r) => r.route.noc).toSet(), {'FSYO', 'SYRK'});
+    expect(exact.first.headsigns, isNotEmpty);
+    // Prefix search: "5" finds 52A as well.
+    final five = await db.searchRoutes('5', limit: 50);
+    expect(five.map((r) => r.route.shortName), contains('52A'));
+    expect(await db.searchRoutes('%'), isEmpty);
+  }, skip: skip);
+
+  test('route variants give each direction with stops and a shape', () async {
+    final route = (await db.searchRoutes('52A')).first.route;
+    final variants = await db.routeVariants(route);
+    expect(variants.length, 2);
+    expect(variants.map((v) => v.direction).toSet().length, 2);
+    for (final v in variants) {
+      expect(v.stops.length, greaterThan(10));
+      expect(v.shape.length, greaterThan(10));
+      expect(v.headsign, isNotEmpty);
+    }
+  }, skip: skip);
+
+  test('previous trip in a block is the same operator, earlier, ending near where this one starts', () async {
+    final stop = (await db.stopByAtco('370022871'))!;
+    final built = DateTime.parse((await db.meta('built_for'))!);
+    final from = DateTime(built.year, built.month, built.day, 12);
+    final deps = await db.departures(stop.id, from, const Duration(minutes: 90));
+    var found = 0;
+    for (final d in deps.where((d) => d.block != null)) {
+      final p = await db.previousInBlock(d);
+      if (p == null) continue;
+      found++;
+      expect(p.route.noc, d.route.noc);
+      expect(p.tripStart.isBefore(d.tripStart), isTrue);
+      expect(p.scheduled.isAfter(d.tripStart), isFalse, reason: 'previous trip ends before this one starts');
+      expect(d.tripStart.difference(p.scheduled), lessThan(const Duration(hours: 3)));
+    }
+    expect(found, greaterThan(5));
+    expect(await db.patternBounds(deps.map((d) => d.patternId)), isNotNull);
+  }, skip: skip);
+
   test('route names sort naturally', () {
     final names = ['X5', '52A', '7', '52', '120', '7a'];
     names.sort(compareRouteNames);

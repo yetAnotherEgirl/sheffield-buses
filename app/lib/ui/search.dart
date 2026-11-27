@@ -2,9 +2,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_state.dart';
 import '../data/models.dart';
+import 'style.dart';
 
-class StopSearch extends SearchDelegate<Stop?> {
-  StopSearch(this.app) : super(searchFieldLabel: 'Stop name or area');
+/// Searches routes ("52A") and stops ("High Street"). Returns the chosen
+/// [Stop] or [RouteInfo], or null if cancelled.
+class AppSearch extends SearchDelegate<Object?> {
+  AppSearch(this.app) : super(searchFieldLabel: 'Bus number or stop name');
 
   final AppState app;
 
@@ -25,24 +28,53 @@ class StopSearch extends SearchDelegate<Stop?> {
 
   Widget _results(BuildContext context) {
     final db = app.db;
-    if (query.trim().length < 2 || db == null) {
-      final favs = app.favouriteStops;
+    final q = query.trim();
+    if (q.isEmpty || db == null) {
       return ListView(children: [
-        for (final s in favs) _tile(context, s, favourite: true),
+        for (final s in app.favouriteStops) _stopTile(context, s, favourite: true),
       ]);
     }
-    return FutureBuilder<List<Stop>>(
-      future: db.searchStops(query),
+    // Route numbers are short, so search routes from the first character;
+    // stop names need at least two.
+    final looksLikeRoute = RegExp(r'^[A-Za-z]{0,2}\d').hasMatch(q) || q.length <= 3;
+    return FutureBuilder<(List<RouteSummary>, List<Stop>)>(
+      future: () async {
+        final routes = looksLikeRoute ? await db.searchRoutes(q) : const <RouteSummary>[];
+        final stops = q.length >= 2 ? await db.searchStops(q) : const <Stop>[];
+        return (
+          routes.where((r) => !app.hiddenOperators.contains(r.route.noc)).toList(),
+          stops,
+        );
+      }(),
       builder: (context, snap) {
-        final stops = snap.data;
-        if (stops == null) return const LinearProgressIndicator();
-        if (stops.isEmpty) return const ListTile(title: Text('No matching stops'));
-        return ListView(children: [for (final s in stops) _tile(context, s)]);
+        final data = snap.data;
+        if (data == null) return const LinearProgressIndicator();
+        final (routes, stops) = data;
+        if (routes.isEmpty && stops.isEmpty) return const ListTile(title: Text('No matching routes or stops'));
+        final theme = Theme.of(context);
+        Widget header(String t) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Text(t, style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.primary)),
+            );
+        return ListView(children: [
+          if (routes.isNotEmpty) header('Routes'),
+          for (final r in routes)
+            ListTile(
+              leading: RouteBadge(name: r.route.shortName, noc: r.route.noc),
+              title: Text(operatorName(r.route.noc)),
+              subtitle: r.headsigns.isEmpty
+                  ? null
+                  : Text(r.headsigns.join(' ↔ '), maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () => close(context, r.route),
+            ),
+          if (stops.isNotEmpty) header('Stops'),
+          for (final s in stops) _stopTile(context, s),
+        ]);
       },
     );
   }
 
-  Widget _tile(BuildContext context, Stop s, {bool favourite = false}) => ListTile(
+  Widget _stopTile(BuildContext context, Stop s, {bool favourite = false}) => ListTile(
         leading: Icon(favourite ? Icons.star : Icons.directions_bus_outlined),
         title: Text(s.title),
         subtitle: Text([s.locality, if (s.bearing != null) 'towards ${s.bearing}'].whereType<String>().join(' · ')),

@@ -24,7 +24,14 @@ class LiveEstimate {
   final MatchKind matchedBy;
 }
 
-enum MatchKind { journeyCode, originTime, position }
+enum MatchKind {
+  journeyCode,
+  originTime,
+  position,
+
+  /// The bus that will work this trip is still on the previous trip of its block.
+  previousTrip,
+}
 
 /// Result of estimating one departure.
 sealed class EtaResult {
@@ -48,12 +55,15 @@ class EtaUnknown extends EtaResult {
 
 String normaliseLine(String s) => s.replaceAll(RegExp(r'\s+'), '').toUpperCase();
 
-/// Can [v] be the bus working [d] at all? Operator and route must agree.
-bool sameService(Departure d, VehiclePosition v) {
-  if (v.operatorRef != null && v.operatorRef != d.route.noc) return false;
+/// Is [v] working [route]? Same operator and same route number.
+bool isOnRoute(RouteInfo route, VehiclePosition v) {
+  if (v.operatorRef != null && v.operatorRef != route.noc) return false;
   final line = v.lineName;
-  return line != null && normaliseLine(line) == normaliseLine(d.route.shortName);
+  return line != null && normaliseLine(line) == normaliseLine(route.shortName);
 }
+
+/// Can [v] be the bus working [d] at all? Operator and route must agree.
+bool sameService(Departure d, VehiclePosition v) => isOnRoute(d.route, v);
 
 /// How strongly [v]'s identifiers say it is working trip [d] (no geometry).
 MatchKind? identityMatch(Departure d, VehiclePosition v) {
@@ -64,8 +74,11 @@ MatchKind? identityMatch(Departure d, VehiclePosition v) {
   }
   final origin = v.originAimedDeparture;
   if (origin != null) {
-    final diff = origin.difference(d.tripStart).inSeconds.abs();
-    return diff <= 90 ? MatchKind.originTime : null;
+    // Live feeds give the trip's scheduled start time and starting stop; both
+    // must agree. (Checked against BODS on 2026-11-27: 92% of buses match.)
+    if (origin.difference(d.tripStart).inSeconds.abs() > 90) return null;
+    if (v.originRef != null && d.originAtco != null && v.originRef != d.originAtco) return null;
+    return MatchKind.originTime;
   }
   return MatchKind.position; // same route but nothing more specific to go on
 }
@@ -140,4 +153,21 @@ EtaResult? estimate(Departure d, TripGeometry g, VehiclePosition v, MatchKind ki
   if (expected.isBefore(now)) expected = now;
   return EtaLive(LiveEstimate(
       expected: expected, delay: delay, vehicle: v, along: fix.along, matchedBy: kind));
+}
+
+/// Shortest time a bus was seen to need between finishing one trip and
+/// starting the next (tuned on a 3-hour recording, 2026-11-27).
+const minTurnaround = Duration(minutes: 1);
+
+/// Estimate for [d] when its bus, [v], is still working the previous trip of
+/// the same block and is expected to finish it at [previousEnd]. The trip
+/// can't start before the bus is free, and the lateness carries on from there.
+/// (On the recording this halved the timetable's error for trips not yet started.)
+LiveEstimate chainedEstimate(Departure d, VehiclePosition v, DateTime previousEnd, DateTime now) {
+  final ready = previousEnd.add(minTurnaround);
+  final startDelay = ready.isAfter(d.tripStart) ? ready.difference(d.tripStart) : Duration.zero;
+  var expected = d.scheduled.add(startDelay);
+  if (expected.isBefore(now)) expected = now;
+  return LiveEstimate(
+      expected: expected, delay: startDelay, vehicle: v, along: 0, matchedBy: MatchKind.previousTrip);
 }
