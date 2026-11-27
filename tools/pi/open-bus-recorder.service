@@ -1,0 +1,17 @@
+# Records the live bus feed around the clock, one folder per day.
+# Installed as a systemd *user* service: see tools/pi/README.md.
+[Unit]
+Description=Sheffield bus live-feed recorder
+
+[Service]
+# Stops at 03:00 (the quietest time); systemd then starts it again straight
+# away, which opens a new day's folder with that day's timetable.
+ExecStart=/usr/bin/python3 %h/sheffield-buses/tools/record_live.py --until 03:00 --no-map
+Restart=always
+RestartSec=30
+# Status 3 = API key rejected: retrying won't help.
+RestartPreventExitStatus=3
+Nice=5
+
+[Install]
+WantedBy=default.target

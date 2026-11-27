@@ -18,6 +18,10 @@ While it runs, a live map of the buses is drawn in the terminal
 Usage:
     python3 tools/record_live.py                # until Ctrl-C
     python3 tools/record_live.py --hours 3      # stop after 3 hours
+    python3 tools/record_live.py --until 03:00  # stop at the next 03:00
+
+To record every day on a Raspberry Pi, see tools/pi/README.md.
+Exits with status 3 if the API key is rejected (so a service doesn't retry).
 """
 from __future__ import annotations
 
@@ -116,6 +120,7 @@ def download_timetable(dest: Path, logfile) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--hours", type=float, help="stop after this many hours (default: run until Ctrl-C)")
+    p.add_argument("--until", help="stop at the next HH:MM (local time)")
     p.add_argument("--interval", type=float, default=15, help="seconds between polls (default 15)")
     p.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "recordings")
     p.add_argument("--no-map", action="store_true", help="print status lines instead of drawing the map")
@@ -130,10 +135,16 @@ def main() -> None:
     snaps.mkdir(parents=True, exist_ok=True)
     logfile = open(session / "log.txt", "a")
     log(f"recording to {session}", logfile)
-    try:
-        download_timetable(session / "timetable.sqlite", logfile)
-    except Exception as e:  # recording is still useful; a timetable can be added later
-        log(f"WARNING: could not download timetable ({e})", logfile)
+    timetable = session / "timetable.sqlite"
+    last_timetable_try = time.monotonic()
+
+    def get_timetable() -> None:
+        try:
+            download_timetable(timetable, logfile)
+        except Exception as e:  # recording is still useful; retried every few minutes
+            log(f"WARNING: could not download timetable ({e}); will retry", logfile)
+
+    get_timetable()
 
     def stop(*_):
         global stopping
@@ -165,11 +176,24 @@ def main() -> None:
                 f"{total_bytes / 1e6:.1f} MB  ·  {errors} errors  ·  Ctrl-C to stop")
 
     end = time.monotonic() + a.hours * 3600 if a.hours else None
+    if a.until:
+        hh, mm = (int(x) for x in a.until.split(":"))
+        now = dt.datetime.now()
+        stop_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if stop_at <= now:
+            stop_at += dt.timedelta(days=1)
+        until_end = time.monotonic() + (stop_at - now).total_seconds()
+        end = min(end, until_end) if end else until_end
+        log(f"will stop at {stop_at:%Y-%m-%d %H:%M}", logfile)
+    key_rejected = False
     polls = errors = total_bytes = 0
     backoff = a.interval
     next_poll = time.monotonic()
     while not stopping and (end is None or time.monotonic() < end):
         now = dt.datetime.now()
+        if not timetable.exists() and time.monotonic() - last_timetable_try > 300:
+            last_timetable_try = time.monotonic()  # e.g. no network yet at boot
+            get_timetable()
         try:
             body, gz = fetch(url)
             data = body if gz else gzip.compress(body)
@@ -190,6 +214,7 @@ def main() -> None:
             errors += 1
             if e.code in (401, 403):
                 log("API key rejected (HTTP %d); stopping" % e.code, logfile)
+                key_rejected = True
                 break
             log(f"HTTP {e.code}; retrying", logfile)
             backoff = min(backoff * 2, 300)
@@ -216,6 +241,8 @@ def main() -> None:
         quiet = False
     log(f"stopped after {polls} polls ({total_bytes / 1e6:.1f} MB, {errors} errors)", logfile)
     logfile.close()
+    if key_rejected:
+        sys.exit(3)
 
 
 if __name__ == "__main__":
