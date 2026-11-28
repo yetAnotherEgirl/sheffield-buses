@@ -17,6 +17,7 @@ requests of its own:
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as dt
 import gzip
 import math
@@ -463,6 +464,26 @@ def render(lines, stations, buses, status: str, cols: int, rows: int, thick: boo
 
 # --- main -----------------------------------------------------------------
 
+def snapshot_offsets(files: list[Path]) -> list[float]:
+    """Seconds from the first snapshot to each one, from their HHMMSS file names (wrapping past midnight).
+    Falls back to 15 s apart for any name that isn't a time."""
+    out: list[float] = []
+    prev = None
+    day = 0
+    for i, f in enumerate(files):
+        name = f.name.split(".")[0]
+        if len(name) == 6 and name.isdigit():
+            secs = int(name[:2]) * 3600 + int(name[2:4]) * 60 + int(name[4:])
+            if prev is not None and secs < prev:
+                day += 86400
+            prev = secs
+            t = secs + day
+        else:
+            t = (out[-1] + 15 if out else 0) if i else 0
+        out.append(t)
+    return [t - out[0] for t in out] if out else out
+
+
 def newest_recording(root: Path) -> Path | None:
     dirs = sorted(d for d in root.glob("*") if (d / "timetable.sqlite").exists())
     return dirs[-1] if dirs else None
@@ -471,7 +492,9 @@ def newest_recording(root: Path) -> Path | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--replay", type=Path, help="play back a finished recording instead of following the newest one")
-    p.add_argument("--speed", type=float, default=10, help="replay speed (default 10x)")
+    p.add_argument("--speed", type=float, default=10,
+                   help="replay speed as a multiple of real time (default 10x; 3600 = 1 hour per second). "
+                        "Frames are skipped when they can't be drawn fast enough")
     p.add_argument("--lines", type=int, default=len(PALETTE),
                    help=f"how many routes to draw (default {len(PALETTE)}, one per colour; more will repeat colours)")
     p.add_argument("--thin", action="store_true", help="draw lines 1 dot wide instead of 2")
@@ -510,7 +533,11 @@ def main() -> None:
         return render(lines, stations, cells, f"{when:%H:%M:%S}  {label}", cols, rows, thick=not a.thin, centre=centre,
                       term_bg=term_bg)
 
-    snaps = lambda: sorted((rec / "snapshots").glob("*.xml.gz"))  # noqa: E731
+    # Files are named HHMMSS; ones earlier than the session's start time (folder YYYY-MM-DD_HHMM) are past midnight.
+    hhmm = rec.name.rpartition("_")[2]
+    started = hhmm + "00" if len(hhmm) == 4 and hhmm.isdigit() else ""  # renamed folder: plain name order
+    snaps = lambda: sorted((rec / "snapshots").glob("*.xml.gz"),  # noqa: E731
+                           key=lambda f: (f.name[:6] < started, f.name))
     if a.once:
         files = snaps()
         sys.stdout.write(frame(files[-1], "single frame") if files else "no snapshots yet\n")
@@ -529,14 +556,24 @@ def main() -> None:
     try:
         if a.replay:
             files = snaps()
-            for i, f in enumerate(files):
-                if stopping:
+            offsets = snapshot_offsets(files)
+            # Play against a clock: show the newest snapshot that is due, skipping any we were too slow to draw.
+            start = time.monotonic()
+            shown = -1
+            while not stopping and files:
+                due = bisect.bisect_right(offsets, (time.monotonic() - start) * a.speed) - 1
+                if due > shown:
+                    shown = due
+                    skipped = f" · skipping frames" if due < len(files) - 1 and \
+                        (time.monotonic() - start) * a.speed >= offsets[due + 1] else ""
+                    sys.stdout.write(frame(files[shown], f"replay {shown + 1}/{len(files)} at {a.speed:g}x{skipped}"
+                                                         " · Ctrl-C to stop"))
+                    sys.stdout.flush()
+                if shown == len(files) - 1:
                     break
-                sys.stdout.write(frame(f, f"replay {i + 1}/{len(files)} at {a.speed:g}x · Ctrl-C to stop"))
-                sys.stdout.flush()
-                end = time.monotonic() + 15 / a.speed
-                while time.monotonic() < end and not stopping:
-                    time.sleep(0.05)
+                wait = start + offsets[shown + 1] / a.speed - time.monotonic()
+                if wait > 0:
+                    time.sleep(min(wait, 0.05))
         else:
             shown = None
             while not stopping:
