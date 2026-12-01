@@ -277,13 +277,18 @@ def easter(year: int) -> dt.date:
     return dt.date(year, month, day + 1)
 
 
+# Standing holidays moved by proclamation (the code then means the new date).
+# Keep in step with check_db.ONE_OFF; test_bank_holiday_tables_agree checks both.
+MOVED_HOLIDAYS = {(2020, "MayDay"): dt.date(2020, 5, 8), (2022, "SpringBank"): dt.date(2022, 6, 2)}
+
+
 def bank_holidays(year: int) -> dict[str, dt.date | None]:
     """England and Wales holidays of `year` under their TransXChange codes.
 
     The *Holiday codes are the weekday a holiday is moved to when it falls at a
-    weekend, and None when it isn't moved. Uses the standing rules; one-off
-    changes by proclamation (e.g. Spring bank holiday moved for a jubilee) are
-    not known here, and operators give those as OtherPublicHoliday dates anyway.
+    weekend, and None when it isn't moved. Standing holidays moved by
+    proclamation are in MOVED_HOLIDAYS; extra one-off holidays have no code
+    (operators give those as OtherPublicHoliday dates).
     """
     def monday_on_or_after(d: dt.date) -> dt.date:
         return d + dt.timedelta(days=-d.weekday() % 7)
@@ -303,13 +308,15 @@ def bank_holidays(year: int) -> dict[str, dt.date | None]:
     taken = {bd} if bd.weekday() < 5 else set()
     cdh = substitute(cd, taken)
     bdh = substitute(bd, taken | {cdh})
-    return {"NewYearsDay": nyd, "NewYearsDayHoliday": substitute(nyd, set()),
+    out = {"NewYearsDay": nyd, "NewYearsDayHoliday": substitute(nyd, set()),
             "GoodFriday": easter(year) - dt.timedelta(days=2),
             "EasterMonday": easter(year) + dt.timedelta(days=1),
             "MayDay": monday_on_or_after(dt.date(year, 5, 1)), "SpringBank": last_monday(5),
             "LateSummerBankHolidayNotScotland": last_monday(8),
             "ChristmasEve": dt.date(year, 12, 24), "ChristmasDay": cd, "ChristmasDayHoliday": cdh,
             "BoxingDay": bd, "BoxingDayHoliday": bdh, "NewYearsEve": dt.date(year, 12, 31)}
+    out.update({code: d for (y, code), d in MOVED_HOLIDAYS.items() if y == year})
+    return out
 
 
 # Holidays outside the Christmas period, which operators treat alike from one to the

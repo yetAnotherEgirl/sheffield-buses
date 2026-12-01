@@ -8,3 +8,4 @@ dist/
 *.sqlite.gz
 recordings/
 pi-recordings/
+.claude/worktrees/

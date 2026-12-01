@@ -22,7 +22,8 @@ from build_db import (ALL_DAYS, DAY_COLS, DEFAULT_BBOX, FOREVER, SCHEMA, bank_ho
                       nye_needs_carrying, open_ended, previous_day_status, project_stops,
                       restore_holiday_collisions, service_rows, shape_version_starts, shift, simplify,
                       version_end_caps)
-from check_db import bank_holidays, easter, holiday, look_ahead, report  # noqa: E402
+from check_db import bank_holidays as check_bank_holidays  # noqa: E402
+from check_db import easter as check_easter, holiday, look_ahead, report  # noqa: E402
 from check_db import main as check_main  # noqa: E402
 
 DB_PATH = os.environ.get("TIMETABLE_DB")
@@ -570,7 +571,7 @@ class _Feed:
     def background(self, noc="FSYO", end=20270930, route="52"):
         """A busy route running every day, with a Sunday service on bank holidays (none on Christmas Day),
         so the operator has a normal level of service."""
-        hols = [int(d.strftime("%Y%m%d")) for y in (2026, 2027) for d in bank_holidays(y)]
+        hols = [int(d.strftime("%Y%m%d")) for y in (2026, 2027) for d in check_bank_holidays(y)]
         self.trips(noc, route, self.service(MON_FRI | SAT, 20261101, end, removes=hols), 60)
         sunday = [h for h in hols if h % 10000 != 1225]
         self.trips(noc, route, self.service(SUN, 20261101, end, adds=sunday, removes=[20261225]), 30,
@@ -592,9 +593,10 @@ def _all_findings(res):
 
 
 def test_bank_holidays_with_substitutes_and_easter():
-    h = lambda y: {d.isoformat(): name for d, (_, name) in bank_holidays(y).items()}  # noqa: E731
-    assert easter(2024) == dt.date(2024, 3, 31) and easter(2025) == dt.date(2025, 4, 20)
-    assert easter(2027) == dt.date(2027, 3, 28) and easter(2038) == dt.date(2038, 4, 25)
+    h = lambda y: {d.isoformat(): name for d, (_, name) in check_bank_holidays(y).items()}  # noqa: E731
+    assert check_easter(2024) == dt.date(2024, 3, 31) and check_easter(2025) == dt.date(2025, 4, 20)
+    assert check_easter(2027) == dt.date(2027, 3, 28) and check_easter(2038) == dt.date(2038, 4, 25)
+    assert all(check_easter(y) == easter(y) for y in range(1990, 2100))
     y26, y27, y28 = h(2026), h(2027), h(2028)
     assert y26["2026-12-28"] == "Boxing Day (substitute)"          # 26 Dec 2026 is a Saturday
     assert "2026-12-27" not in y26
@@ -1073,13 +1075,28 @@ def test_reasonable_sizes(db):
     assert db.execute("SELECT count(*) FROM routes").fetchone()[0] > 50
 
 
+def test_bank_holiday_tables_agree():
+    """build_db (TXC codes) and check_db (look-ahead) keep separate holiday tables."""
+    import build_db
+    import check_db
+    for year in range(2018, 2045):
+        txc = {d for code, d in build_db.bank_holidays(year).items()
+               if d and code not in ("ChristmasEve", "NewYearsEve")}
+        look = {d for d, (_, name) in check_db.bank_holidays(year).items()
+                if d.year == year and name not in check_db.ONE_OFF.values()}
+        assert txc == look, year
+
+
 @needs_db
 def test_city_centre_stop_has_departures_from_both_operators(db):
     stop = db.execute("SELECT id FROM stops WHERE atco = '370022871'").fetchone()  # Church St/High St HS4
     assert stop, "Church Street/High Street HS4 missing"
     built_for = dt.date.fromisoformat(db.execute("SELECT value FROM meta WHERE key='built_for'").fetchone()[0])
-    # next weekday on or after the build date, 08:00-20:00
-    day = built_for + dt.timedelta(days=(7 - built_for.weekday()) % 7 if built_for.weekday() > 4 else 0)
+    # next ordinary weekday on or after the build date (not a bank holiday or 24/31 Dec), 08:00-20:00
+    import check_db
+    day = built_for
+    while day.weekday() > 4 or check_db.holiday(day) or (day.month, day.day) in ((12, 24), (12, 31)):
+        day += dt.timedelta(days=1)
     rows = db.execute(DEPARTURES_SQL, dict(stop=stop[0], date=int(day.strftime("%Y%m%d")),
                                            dow=day.weekday(), start=8 * 3600, end=20 * 3600)).fetchall()
     assert len(rows) > 50
