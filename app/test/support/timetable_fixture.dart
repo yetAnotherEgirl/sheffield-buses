@@ -54,6 +54,13 @@ class FakeSync extends TimetableSync {
   String? installed;
   Object? failWith;
   int calls = 0;
+  int discarded = 0;
+
+  @override
+  Future<void> discardInstalled() async {
+    discarded++;
+    installed = null;
+  }
 
   @override
   Future<String?> installedPath() async => installed;

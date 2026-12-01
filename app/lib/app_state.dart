@@ -83,6 +83,11 @@ class AppState extends ChangeNotifier {
   int _failures = 0;
   AppLifecycleListener? _lifecycle;
 
+  /// While the app stays in the foreground after a failed check, the check
+  /// is retried when the backoff runs out (there may be no resume to do it).
+  Timer? _retryTimer;
+  bool _foreground = true;
+
   /// How long to wait after [failures] failed checks in a row.
   static Duration retryDelay(int failures) {
     if (failures <= 0) return recheckAfter;
@@ -97,9 +102,19 @@ class AppState extends ChangeNotifier {
     apiKey = await _secure.read(key: _keyName);
     _rebuildBods();
 
-    final path = await _sync.installedPath();
+    var path = await _sync.installedPath();
     if (path != null) {
-      await _open(path);
+      try {
+        await _open(path);
+      } catch (e) {
+        // A damaged file would otherwise be kept for good: the manifest
+        // still matches, so update() would never download it again.
+        debugPrint('installed timetable unusable, downloading it again: $e');
+        await _discardInstalled();
+        path = null;
+      }
+    }
+    if (path != null) {
       _listenForResume();
       updateTimetable(background: true);
     } else {
@@ -113,7 +128,15 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void _listenForResume() => _lifecycle ??= AppLifecycleListener(onResume: onResume);
+  void _listenForResume() => _lifecycle ??= AppLifecycleListener(onResume: onResume, onHide: onHide);
+
+  Future<void> _discardInstalled() async {
+    try {
+      await _sync.discardInstalled();
+    } catch (e) {
+      debugPrint('could not delete the installed timetable: $e');
+    }
+  }
 
   /// Opens the timetable at [path] and makes it current. Opens run one at a
   /// time, so two overlapping calls can't both take the same "old" database
@@ -132,6 +155,7 @@ class AppState extends ChangeNotifier {
     final String? version;
     Map<int, int>? remap;
     try {
+      await next.verify();
       nextStops = await next.areaStops();
       byAtco = await next.stopsByAtco();
       version = await next.meta('built_for');
@@ -181,8 +205,16 @@ class AppState extends ChangeNotifier {
     return id == null ? null : RouteInfo(id: id, shortName: route.shortName, noc: route.noc);
   }
 
+  /// Called when the app goes to the background: no retries from there.
+  void onHide() {
+    _foreground = false;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
   /// Called when the app returns to the foreground.
   void onResume({DateTime? now}) {
+    _foreground = true;
     final due = _nextCheck;
     if (due == null || !(now ?? _clock()).isBefore(due)) {
       updateTimetable(background: true); // the open timetable stays usable meanwhile
@@ -199,13 +231,38 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       final path = await _sync.update();
-      if (path != null) await _open(path);
+      if (path != null) {
+        try {
+          await _open(path);
+        } catch (_) {
+          await _discardInstalled(); // so the next check downloads it again
+          rethrow;
+        }
+      }
+      _retryTimer?.cancel();
+      _retryTimer = null;
       _failures = 0;
       _nextCheck = _clock().add(recheckAfter);
       timetableError = null;
+      if (db == null) {
+        // "Up to date", yet nothing could be opened (the damaged file could
+        // not be deleted, say). Delete it again so the retry button
+        // downloads, and show the retry screen rather than hang on loading.
+        await _discardInstalled();
+        timetableError = 'The saved timetable could not be opened. Try again to download it.';
+        timetableState = TimetableState.missing;
+      }
     } catch (e) {
       _failures++;
-      _nextCheck = _clock().add(retryDelay(_failures));
+      final delay = retryDelay(_failures);
+      _nextCheck = _clock().add(delay);
+      _retryTimer?.cancel();
+      _retryTimer = _foreground
+          ? Timer(delay, () {
+              _retryTimer = null;
+              updateTimetable(background: true);
+            })
+          : null;
       if (background && db != null) {
         debugPrint('background timetable check failed: $e');
       } else {
@@ -254,6 +311,7 @@ class AppState extends ChangeNotifier {
   @override
   void dispose() {
     _lifecycle?.dispose();
+    _retryTimer?.cancel();
     for (final MapEntry(key: old, value: timer) in _retiring.entries) {
       timer.cancel();
       old.close();

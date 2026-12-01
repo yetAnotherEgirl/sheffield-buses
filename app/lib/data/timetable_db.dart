@@ -67,6 +67,17 @@ class TimetableDb {
     }
   }
 
+  /// Throws unless this looks like a whole, readable timetable: SQLite's
+  /// quick integrity check (tens of milliseconds for this database) and the
+  /// schema marker the pipeline writes.
+  Future<void> verify() => _use((db) async {
+        final check = await db.rawQuery('PRAGMA quick_check');
+        final result = check.isEmpty ? null : check.first.values.first;
+        if (result != 'ok') throw FormatException('timetable database is damaged: $result');
+        final schema = await db.query('meta', where: 'key = ?', whereArgs: ['schema']);
+        if (schema.isEmpty) throw const FormatException('timetable database has no schema version');
+      });
+
   Future<String?> meta(String key) => _use((db) async {
         final rows = await db.query('meta', where: 'key = ?', whereArgs: [key]);
         return rows.isEmpty ? null : rows.first['value'] as String;

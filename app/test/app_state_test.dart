@@ -1,3 +1,4 @@
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_bus/app_state.dart';
 
@@ -20,6 +21,7 @@ void main() {
     app.onResume(now: now.add(AppState.recheckAfter + const Duration(minutes: 1)));
     await Future<void>.delayed(Duration.zero);
     expect(sync.calls, 2);
+    app.dispose();
   });
 
   test('after a failed check (no signal) the next resume retries soon, backing off', () async {
@@ -57,6 +59,7 @@ void main() {
     expect(sync.calls, 5);
     await resumeAt(const Duration(minutes: 30) + AppState.recheckAfter);
     expect(sync.calls, 6);
+    app.dispose();
   });
 
   test('the retry delay doubles and is capped at the normal interval', () {
@@ -73,5 +76,47 @@ void main() {
     await app.updateTimetable(background: true);
     expect(app.timetableState, TimetableState.missing);
     expect(app.timetableError, contains('Failed host lookup'));
+    app.dispose();
+  });
+
+  test('while the app stays open after a failed check, it retries when the backoff runs out', () {
+    fakeAsync((async) {
+      final start = DateTime(2026, 12, 1, 8);
+      final sync = FakeSync([])..failWith = Exception('Failed host lookup');
+      final app = AppState(sync: sync, clock: () => start.add(async.elapsed));
+      app.onResume();
+      async.flushMicrotasks();
+      expect(sync.calls, 1);
+
+      async.elapse(const Duration(minutes: 1, seconds: 59));
+      expect(sync.calls, 1);
+      async.elapse(const Duration(seconds: 1));
+      expect(sync.calls, 2, reason: 'retried after 2 minutes without a resume');
+      async.elapse(const Duration(minutes: 4));
+      expect(sync.calls, 3, reason: 'then after 4');
+
+      sync.failWith = null;
+      async.elapse(const Duration(minutes: 8));
+      expect(sync.calls, 4);
+      async.elapse(const Duration(hours: 10));
+      expect(sync.calls, 4, reason: 'no more timed checks once one has worked');
+      app.dispose();
+    });
+  });
+
+  test('no timed retries while the app is in the background', () {
+    fakeAsync((async) {
+      final sync = FakeSync([])..failWith = Exception('Failed host lookup');
+      final app = AppState(sync: sync, clock: () => DateTime(2026, 12, 1).add(async.elapsed));
+      app.onResume();
+      async.flushMicrotasks();
+      app.onHide();
+      async.elapse(const Duration(hours: 5));
+      expect(sync.calls, 1);
+      app.onResume(); // back: the check is due, so it runs at once
+      async.flushMicrotasks();
+      expect(sync.calls, 2);
+      app.dispose();
+    });
   });
 }

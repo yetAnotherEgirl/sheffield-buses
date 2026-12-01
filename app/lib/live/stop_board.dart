@@ -28,12 +28,19 @@ class StopBoard extends ChangeNotifier {
     required this.stop,
     required this.bods,
     DateTime Function()? clock,
-  }) : _clock = clock ?? DateTime.now;
+    @visibleForTesting Duration? pollInterval,
+  })  : _clock = clock ?? DateTime.now,
+        _pollInterval = pollInterval ?? livePollInterval;
 
   final TimetableDb db;
   final Stop stop;
   final BodsClient? bods;
   final DateTime Function() _clock;
+
+  /// How often the board is refreshed: live positions when there is an API
+  /// key, and in any case the timetable (reloaded at most once a minute) so
+  /// buses that have left drop off the list.
+  final Duration _pollInterval;
 
   List<RouteInfo> routes = const [];
   List<BoardRow> rows = const [];
@@ -77,8 +84,8 @@ class StopBoard extends ChangeNotifier {
       liveStatus = LiveStatus.loading;
       _notify();
       await refresh();
-      if (!_disposed && !_paused) _schedule();
     }
+    if (!_disposed && !_paused) _schedule();
   }
 
   void pause() {
@@ -89,15 +96,14 @@ class StopBoard extends ChangeNotifier {
   void resume() {
     if (!_paused) return;
     _paused = false;
-    if (bods != null) {
-      refresh();
-      _schedule();
-    }
+    refresh();
+    _schedule();
   }
 
   void _schedule() {
     _timer?.cancel();
-    _timer = Timer.periodic(livePollInterval, (_) => refresh());
+    if (_disposed) return;
+    _timer = Timer.periodic(_pollInterval, (_) => refresh());
   }
 
   Future<void> _loadTimetable() async {
@@ -144,7 +150,11 @@ class StopBoard extends ChangeNotifier {
     _busy = true;
     try {
       final now = _clock();
-      if (now.difference(_lastTimetableLoad) > const Duration(minutes: 1)) await _loadTimetable();
+      if (now.difference(_lastTimetableLoad) > const Duration(minutes: 1)) {
+        await _loadTimetable();
+      } else {
+        _rebuildRows(); // drop buses that have left since the last load
+      }
       final client = bods;
       final b = _bounds;
       if (client == null || b == null) return;
@@ -165,9 +175,14 @@ class StopBoard extends ChangeNotifier {
       liveError = e.message;
       if (e.badKey) _timer?.cancel();
     } catch (e) {
-      liveStatus = LiveStatus.error;
-      liveError = 'Live times unavailable';
-      debugPrint('live refresh failed: $e');
+      if (bods == null) {
+        // Timetable only: nothing live to report; tried again on the next tick.
+        debugPrint('timetable reload failed: $e');
+      } else {
+        liveStatus = LiveStatus.error;
+        liveError = 'Live times unavailable';
+        debugPrint('live refresh failed: $e');
+      }
     } finally {
       _busy = false;
       _notify();
