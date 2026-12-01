@@ -116,7 +116,11 @@ jobs:
       - name: Check the coming weeks
         id: lookahead
         continue-on-error: true
-        run: python pipeline/check_db.py build/sheffield.sqlite --days 42 --github
+        run: |
+          args=(build/sheffield.sqlite --days 42 --github)
+          # The build being replaced shows routes that stopped just before this one.
+          [ ! -f input/previous.sqlite ] || args+=(--previous input/previous.sqlite)
+          python pipeline/check_db.py "${args[@]}"
 
       - name: Compress and sign
         env:

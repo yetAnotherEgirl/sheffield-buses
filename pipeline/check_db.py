@@ -639,6 +639,8 @@ def report(res: LookAhead, meta: dict) -> str:
              + (f", {len(warn)} warning(s) further ahead" if warn else ""), "",
              f"Built for {meta.get('built_for')} from BODS feed {meta.get('feed_version')}. "
              f"Calendar fixes applied: {meta.get('calendar_fixes', 'n/a')}.", ""]
+    if meta.get("calendar_warnings") and meta["calendar_warnings"] != "none":
+        lines += [f"**Calendar warnings from the build:** {meta['calendar_warnings']}", ""]
     if bad:
         lines += ["### Problems", ""]
         lines += [f"- **{r['day']:%a %d %b %Y}**: " + "; ".join(r["problems"]) for r in bad]
