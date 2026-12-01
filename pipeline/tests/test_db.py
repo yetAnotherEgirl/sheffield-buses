@@ -16,7 +16,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_db import (date_list_caps, fix_bods_calendar, project_stops, shift, simplify,  # noqa: E402
                       version_end_caps)
-from check_db import look_ahead  # noqa: E402
+from check_db import bank_holidays, easter, holiday, look_ahead, report  # noqa: E402
+from check_db import main as check_main  # noqa: E402
 
 DB_PATH = os.environ.get("TIMETABLE_DB")
 needs_db = pytest.mark.skipif(not DB_PATH, reason="set TIMETABLE_DB to a built database")
@@ -159,11 +160,260 @@ def test_look_ahead_flags_empty_days_and_duplicates():
                    [(s, 6 * 3600 + 1800 * k) for s in (1, 2) for k in range(34)])
     db.executemany("INSERT INTO trips (pattern_id, service_id, start_time) VALUES (2, 3, ?)",
                    [(7 * 3600 + 3600 * k,) for k in range(12)])
-    rows = {r["day"]: r for r in look_ahead(db, dt.date(2026, 12, 1), 21)}
+    rows = {r["day"]: r for r in look_ahead(db, dt.date(2026, 12, 1), 21).rows}
     assert rows[dt.date(2026, 12, 8)]["problems"][0].startswith("FSYO: only 0 trips")
     assert any("duplicated" in p for p in rows[dt.date(2026, 12, 15)]["problems"])
     assert rows[dt.date(2026, 12, 2)]["problems"] == []
-    assert rows[dt.date(2026, 12, 10)]["problems"] == ["FSYO: no trips on route 7"]
+    # Route 7 is reported once, on the first day it's missing, not again every day after.
+    assert any(p.startswith("FSYO: no trips at all on route 7 from Tue 8 Dec 2026")
+               for p in rows[dt.date(2026, 12, 8)]["problems"])
+    assert rows[dt.date(2026, 12, 10)]["problems"] == []
+
+
+# --- look-ahead rules on small synthetic timetables ---------------------------
+
+MON_FRI, SAT, SUN, DAILY = 0b0011111, 0b0100000, 0b1000000, 0b1111111
+
+
+class _Feed:
+    """A tiny timetable database in the app's schema (only the tables check_db reads)."""
+
+    def __init__(self, path=":memory:", built_for="2026-12-01"):
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE services (id INTEGER PRIMARY KEY, days INTEGER, start_date INTEGER, end_date INTEGER);
+            CREATE TABLE service_exceptions (service_id INTEGER, date INTEGER, type INTEGER);
+            CREATE TABLE agencies (id INTEGER PRIMARY KEY, noc TEXT);
+            CREATE TABLE routes (id INTEGER PRIMARY KEY, agency_id INTEGER, short_name TEXT);
+            CREATE TABLE patterns (id INTEGER PRIMARY KEY, route_id INTEGER);
+            CREATE TABLE trips (id INTEGER PRIMARY KEY, pattern_id INTEGER, service_id INTEGER,
+                                start_time INTEGER);
+        """)
+        self.db.executemany("INSERT INTO meta VALUES (?, ?)", [("built_for", built_for), ("feed_version", "test")])
+        self.patterns, self.next_service = {}, 1
+
+    def service(self, days, start, end, adds=(), removes=()):
+        sid = self.next_service
+        self.next_service += 1
+        self.db.execute("INSERT INTO services VALUES (?, ?, ?, ?)", (sid, days, start, end))
+        self.db.executemany("INSERT INTO service_exceptions VALUES (?, ?, ?)",
+                            [(sid, d, 1) for d in adds] + [(sid, d, 2) for d in removes])
+        return sid
+
+    def trips(self, noc, route, sid, n, first=6 * 3600, step=1800):
+        if (noc, route) not in self.patterns:
+            agency = self.db.execute("SELECT id FROM agencies WHERE noc = ?", (noc,)).fetchone()
+            agency = agency[0] if agency else self.db.execute("INSERT INTO agencies (noc) VALUES (?)", (noc,)).lastrowid
+            rid = self.db.execute("INSERT INTO routes (agency_id, short_name) VALUES (?, ?)", (agency, route)).lastrowid
+            self.patterns[(noc, route)] = self.db.execute("INSERT INTO patterns (route_id) VALUES (?)",
+                                                          (rid,)).lastrowid
+        self.db.executemany("INSERT INTO trips (pattern_id, service_id, start_time) VALUES (?, ?, ?)",
+                            [(self.patterns[(noc, route)], sid, first + step * k) for k in range(n)])
+
+    def background(self, noc="FSYO", end=20270930, route="52"):
+        """A busy route running every day, with a Sunday service on bank holidays (none on Christmas Day),
+        so the operator has a normal level of service."""
+        hols = [int(d.strftime("%Y%m%d")) for y in (2026, 2027) for d in bank_holidays(y)]
+        self.trips(noc, route, self.service(MON_FRI | SAT, 20261101, end, removes=hols), 60)
+        sunday = [h for h in hols if h % 10000 != 1225]
+        self.trips(noc, route, self.service(SUN, 20261101, end, adds=sunday, removes=[20261225]), 30,
+                   first=8 * 3600)
+
+
+def _dates(start, end, days=MON_FRI, skip=()):
+    out, d = [], dt.date.fromisoformat(start)
+    while d <= dt.date.fromisoformat(end):
+        if days & (1 << d.weekday()) and d.isoformat() not in skip:
+            out.append(int(d.strftime("%Y%m%d")))
+        d += dt.timedelta(days=1)
+    return out
+
+
+def _all_findings(res):
+    return ([(r["day"], p) for r in res.rows for p in r["problems"]] +
+            [(f.day, f"{f.noc}: {f.text}") for f in res.warnings])
+
+
+def test_bank_holidays_with_substitutes_and_easter():
+    h = lambda y: {d.isoformat(): name for d, (_, name) in bank_holidays(y).items()}  # noqa: E731
+    assert easter(2024) == dt.date(2024, 3, 31) and easter(2025) == dt.date(2025, 4, 20)
+    assert easter(2027) == dt.date(2027, 3, 28) and easter(2038) == dt.date(2038, 4, 25)
+    y26, y27, y28 = h(2026), h(2027), h(2028)
+    assert y26["2026-12-28"] == "Boxing Day (substitute)"          # 26 Dec 2026 is a Saturday
+    assert "2026-12-27" not in y26
+    assert y27["2027-12-27"] == "Christmas Day (substitute)" and y27["2027-12-28"] == "Boxing Day (substitute)"
+    assert y28["2028-01-03"] == "New Year's Day (substitute)"      # 1 Jan 2028 is a Saturday
+    assert y27["2027-03-26"] == "Good Friday" and y27["2027-03-29"] == "Easter Monday"
+    assert y27["2027-05-03"] == "Early May bank holiday" and y27["2027-05-31"] == "Spring bank holiday"
+    assert y27["2027-08-30"] == "Summer bank holiday"
+    assert len(y27) == 10  # 8 holidays, plus two substitutes
+    assert h(2022)["2022-06-02"] == "Spring bank holiday" and "2022-05-30" not in h(2022)
+    assert h(2020)["2020-05-08"] == "Early May bank holiday" and "2020-05-04" not in h(2020)
+    assert h(2032)["2032-12-27"] == "Christmas Day (substitute)"  # 25 Dec 2032 is a Saturday
+    assert h(2033)["2033-12-27"] == "Christmas Day (substitute)"  # a Sunday: Boxing Day is the Monday
+    assert holiday(dt.date(2027, 12, 25))[0] == "christmas"
+
+
+def test_route_vanishing_after_christmas_is_seen_from_a_christmas_build():
+    # Bug 9: the old baseline (first week minus 19 Dec - 3 Jan) was empty for a build on 20 Dec.
+    f = _Feed()
+    f.background()
+    f.trips("SYRK", "8", f.service(MON_FRI, 20261101, 20261218), 25)
+    christmas_weekdays = _dates("2026-12-21", "2026-12-31", skip={"2026-12-25", "2026-12-28"})
+    f.trips("SYRK", "8", f.service(0, 0, 0, adds=christmas_weekdays), 24)
+    f.trips("SYRK", "8", f.service(SAT, 20261219, 20270919), 18)  # Saturdays carry on
+    f.trips("SYRK", "88", f.service(DAILY, 20261101, 20270919), 50)
+    for start in ("2026-12-01", "2026-12-13", "2026-12-20"):
+        res = look_ahead(f.db, dt.date.fromisoformat(start), 42)
+        hits = [(d, p) for d, p in _all_findings(res) if "route 8 " in p]
+        assert [d for d, _ in hits] == [dt.date(2027, 1, 4)], (start, hits)
+        assert "no Mon" in hits[0][1] and "trips on route 8 from Mon 4 Jan 2027" in hits[0][1]
+        assert any("route 8 " in p for p in res.rows[(dt.date(2027, 1, 4) - res.start).days]["problems"])
+
+
+def test_previous_build_shows_a_route_that_stopped_before_the_build_date():
+    prev = _Feed()
+    prev.background(noc="SYRK", route="88")
+    prev.trips("SYRK", "8", prev.service(MON_FRI, 20261101, 20261231), 25)
+    prev.trips("SYRK", "8", prev.service(SAT, 20261101, 20270919), 18)
+    cur = _Feed()
+    cur.background(noc="SYRK", route="88")
+    cur.trips("SYRK", "8", cur.service(SAT, 20261101, 20270919), 18)  # the weekday timetable is gone
+    start = dt.date(2027, 1, 3)
+    alone = look_ahead(cur.db, start, 42)
+    assert not any("route 8 " in p for _, p in _all_findings(alone))
+    assert any("--previous" in n for n in alone.notes)  # said, not silently skipped
+    both = look_ahead(cur.db, start, 42, previous=prev.db)
+    assert [d for d, p in _all_findings(both) if "route 8 " in p] == [dt.date(2027, 1, 4)]
+    assert not any("--previous" in n for n in both.notes)
+
+
+def test_school_routes_may_stop_for_holidays_but_not_for_good():
+    f = _Feed()
+    f.background()
+    term = _dates("2026-11-30", "2026-12-18") + _dates("2027-01-04", "2027-02-12") + _dates("2027-02-22", "2027-03-26")
+    f.trips("FSYO", "765", f.service(0, 0, 0, adds=term), 2)                               # next term published
+    f.trips("FSYO", "766", f.service(0, 0, 0, adds=_dates("2026-11-30", "2026-12-18")), 2)  # not yet
+    res = look_ahead(f.db, dt.date(2026, 12, 1), 42)
+    found = _all_findings(res)
+    assert not any("765" in p for r in res.rows for p in r["problems"])
+    hits = [(d, p) for d, p in found if "766" in p]
+    # Flagged from the likely start of term, not from the first day of the holidays.
+    assert hits and hits[0][0] == dt.date(2027, 1, 4) and "school route 766" in hits[0][1]
+
+
+def test_low_frequency_routes_are_checked_too():
+    # Bug 12: routes with under 10 trips a day were never checked.
+    f = _Feed()
+    f.background()
+    f.trips("FSYO", "216", f.service(MON_FRI | SAT, 20261101, 20270115), 1)
+    f.trips("FSYO", "217", f.service(MON_FRI | SAT, 20261101, 20270930), 1)
+    res = look_ahead(f.db, dt.date(2026, 12, 1), 60)
+    hits = [(d, p) for d, p in _all_findings(res) if "route 216 " in p]
+    assert hits == [(dt.date(2027, 1, 16), hits[0][1])] and "no trips at all on route 216" in hits[0][1]
+    assert not any("217" in p for _, p in _all_findings(res))
+
+
+def test_holidays_compared_with_sundays_and_with_each_other():
+    # Bug 10: Christmas Day, Boxing Day and New Year's Day were allowlisted, so an operator losing its
+    # New Year's Day service went unnoticed.
+    f = _Feed()
+    xmas_off = [20261225, 20261228, 20270101]
+    for noc in ("FSYO", "SYRK"):
+        f.trips(noc, "52", f.service(MON_FRI, 20261101, 20270930, removes=xmas_off), 60)
+        f.trips(noc, "52", f.service(SAT, 20261101, 20270930, removes=[20261226]), 50)
+        # Sunday timetable, also on the substitute bank holiday (Stagecoach's isn't, by mistake)
+        f.trips(noc, "52", f.service(SUN, 20261101, 20270930, adds=[20261228] if noc == "FSYO" else []), 30)
+    f.trips("FSYO", "52", f.service(0, 0, 0, adds=[20261226]), 20, first=7 * 3600)  # Boxing Day only
+    res = look_ahead(f.db, dt.date(2026, 12, 1), 42)
+    found = _all_findings(res)
+    msg = lambda day: [p for d, p in found if d == day]  # noqa: E731
+    assert msg(dt.date(2027, 1, 1)) == ["FSYO: only 0 trips on New Year's Day, but 20 on Boxing Day (Sat 26 Dec 2026)"]
+    assert msg(dt.date(2026, 12, 25)) == []          # no service on Christmas Day is normal
+    assert msg(dt.date(2026, 12, 26)) == []          # Stagecoach runs neither Boxing Day nor New Year's Day
+    assert msg(dt.date(2026, 12, 28)) == ["SYRK: only 0 trips on Boxing Day (substitute) (a Sunday has about 30); "
+                                          "the holiday timetable may not be published yet"]
+
+
+def test_boxing_day_missing_from_the_data_is_reported_not_skipped():
+    f = _Feed()
+    f.background()
+    res = look_ahead(f.db, dt.date(2026, 12, 28), 14)
+    assert any("Boxing Day isn't in the data" in n for n in res.notes)
+
+
+def test_bank_holiday_that_looks_like_an_ordinary_weekday():
+    # Bug 11: BODS left the Summer bank holiday out of First's data, so it showed a normal Monday.
+    f = _Feed(built_for="2027-07-26")
+    for noc in ("FSYO", "SYRK"):
+        hol = [20270830] if noc == "SYRK" else []      # only Stagecoach's data marks the holiday
+        f.trips(noc, "52", f.service(MON_FRI, 20270101, 20271030, removes=hol), 60)
+        f.trips(noc, "52", f.service(SUN, 20270101, 20271030, adds=hol), 30, first=8 * 3600)
+    res = look_ahead(f.db, dt.date(2027, 7, 26), 42)
+    hits = [p for d, p in _all_findings(res) if d == dt.date(2027, 8, 30)]
+    assert len(hits) == 1 and hits[0].startswith("FSYO: Summer bank holiday has 60 trips, 100% the same "
+                                                 "as an ordinary Monday")
+
+
+def test_christmas_timetable_left_running():
+    # Bug 11: a Fridays-only calendar from First's 27 Dec Christmas version, which BODS ran for 9 months.
+    f = _Feed()
+    f.background()
+    f.trips("FSYO", "1", f.service(1 << 4, 20261227, 20270927, removes=[20270101]), 18)
+    # Stagecoach's 19 Dec version is its real timetable from then on: it runs over Christmas too.
+    f.trips("SYRK", "8", f.service(SAT, 20261219, 20270919), 18)
+    f.trips("SYRK", "88", f.service(DAILY, 20261101, 20270919), 50)
+    for start, first in (("2026-12-01", dt.date(2027, 1, 8)), ("2026-12-20", dt.date(2027, 1, 8)),
+                         ("2027-03-01", dt.date(2027, 3, 5))):
+        res = look_ahead(f.db, dt.date.fromisoformat(start), 42)
+        found = _all_findings(res)
+        hits = [(d, p) for d, p in found if "route 1 " in p]
+        assert [d for d, _ in hits] == [first], (start, found)
+        assert "Christmas timetable version (starting Sun 27 Dec 2026)" in hits[0][1]
+        assert not any("route 8 " in p for _, p in found)
+
+
+def test_extra_service_from_overlapping_timetables():
+    f = _Feed()
+    f.trips("FSYO", "52", f.service(DAILY, 20261101, 20270930), 100)
+    # a second version from 4 Jan whose journeys are 5 minutes later: no exact duplicates
+    f.trips("FSYO", "52", f.service(DAILY, 20270104, 20270930), 100, first=6 * 3600 + 300)
+    res = look_ahead(f.db, dt.date(2026, 12, 1), 42)
+    probs = {r["day"]: r["problems"] for r in res.rows}
+    assert probs[dt.date(2027, 1, 4)] == ["FSYO: 200 trips, usually about 100: extra service"]
+    assert probs[dt.date(2027, 1, 3)] == []
+
+
+def test_far_future_problems_are_warnings_and_the_end_of_the_data_is_a_note():
+    # Bug 12: only 42 days were checked. Later problems are now warnings; the end of the published data
+    # (every route ending together) is a note, not a warning about every route.
+    f = _Feed()
+    f.background(end=20270827)
+    f.trips("FSYO", "9", f.service(MON_FRI, 20261101, 20270430), 40)
+    f.trips("FSYO", "10", f.service(DAILY, 20261101, 20270827), 40)
+    res = look_ahead(f.db, dt.date(2026, 12, 1), 42)
+    assert not res.problems
+    assert [(w.day, w.kind) for w in res.warnings] == [(dt.date(2027, 5, 4), "route")]
+    assert "no trips at all on route 9 from Tue 4 May 2027" in res.warnings[0].text
+    assert any("thins out after Fri 27 Aug 2027" in n for n in res.notes)
+    text = report(res, {"built_for": "2026-12-01"})
+    assert "0 problem day(s) in the next 42 days, 1 warning(s) further ahead" in text
+    assert "### Warnings" in text and "### Not checked" in text
+
+
+def test_github_outputs(tmp_path, monkeypatch):
+    path = tmp_path / "t.sqlite"
+    f = _Feed(str(path))
+    f.background()
+    f.trips("FSYO", "9", f.service(MON_FRI, 20261101, 20270430), 40)
+    f.db.commit()
+    out, summary = tmp_path / "out", tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert check_main([str(path), "--github", "--strict"]) == 0  # warnings alone don't fail
+    assert out.read_text() == "problems=false\nwarnings=true\n"
+    assert summary.read_text().startswith("## Timetable look-ahead: 0 problem day(s)")
 
 
 def _cal(start: str, end: str) -> dict:
