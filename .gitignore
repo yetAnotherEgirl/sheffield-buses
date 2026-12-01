@@ -7,3 +7,4 @@ dist/
 *.sqlite
 *.sqlite.gz
 recordings/
+pi-recordings/

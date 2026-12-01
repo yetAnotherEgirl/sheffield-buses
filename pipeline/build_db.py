@@ -223,10 +223,182 @@ def project_stops(points: list[tuple[float, float]], stops: list[tuple[float, fl
     return out
 
 
+# --- BODS calendar corrections ----------------------------------------------
+#
+# BODS's TransXChange-to-GTFS converter writes the bank-holiday code
+# <NewYearsEve/> as 1 December instead of 31 December (seen in the Yorkshire
+# feed of 2026-11-27: every First and Stagecoach weekday journey was removed on
+# Tue 1 Dec 2026, while 31 Dec got nothing). "Not on NYE" becomes a removal on
+# 1 Dec and "runs on NYE" an addition on 1 Dec, but only for timetables whose
+# period covers 1 Dec. The Christmas timetables that hold the real NYE journeys
+# start later, so their NYE entries are lost entirely.
+#
+# Both corrections switch on only when the feed shows the bug, so they stop by
+# themselves once BODS fixes the converter.
+
+def ymd(d: dt.date) -> int:
+    return int(d.strftime("%Y%m%d"))
+
+
+def shift(day: int, days: int) -> int:
+    """YYYYMMDD integer moved by a number of days (real date arithmetic)."""
+    return ymd(dt.date(day // 10000, day // 100 % 100, day % 100) + dt.timedelta(days=days))
+
+
+def isolated_exceptions(exc: dict[str, dict[int, int]], day: int) -> int:
+    """Services with an exception on `day` but not the same one a week before or after.
+
+    Real weekly patterns (school days, every-Tuesday removals) repeat a week
+    apart; a converter mistake on one date does not.
+    """
+    before, after = shift(day, -7), shift(day, 7)
+    return sum(1 for e in exc.values()
+               if (t := e.get(day)) is not None and e.get(before) != t and e.get(after) != t)
+
+
+def fix_bods_calendar(cal: dict, exc: dict[str, dict[int, int]]) -> tuple[list[tuple], list[str]]:
+    """Undo the BODS New Year's Eve date bug in place, on the whole feed's exceptions.
+
+    `cal` maps service_id -> calendar.txt row (date-list services have none);
+    `exc` maps service_id -> {YYYYMMDD: exception_type}.
+    Returns (changes, notes): changes are (service_id, date, old type, new type),
+    with None meaning no exception; notes say what was detected.
+    """
+    changes: list[tuple] = []
+    notes: list[str] = []
+    dates = {d for e in exc.values() for d in e}
+    if not dates:
+        return changes, notes
+    feed_end = max([*dates, *(int(c["end_date"]) for c in cal.values())])
+
+    for year in sorted({d // 10000 for d in dates}):
+        dec1, dec24, dec31 = year * 10000 + 1201, year * 10000 + 1224, year * 10000 + 1231
+
+        # 1 Dec: far more one-off exceptions than any ordinary day, and not mirrored on 31 Dec.
+        if dec1 in dates:
+            n1 = isolated_exceptions(exc, dec1)
+            typical = sorted(isolated_exceptions(exc, shift(dec1, k)) for k in range(1, 18))[8]
+            n31 = isolated_exceptions(exc, dec31)
+            fire = n1 >= max(30, 5 * typical) and n31 < n1 / 2
+            notes.append(f"{year}-12-01: {n1} one-off exceptions (typical day {typical}, 31 Dec {n31}): "
+                         + ("BODS New Year's Eve bug detected, correcting" if fire else "looks normal"))
+            if fire:
+                week_later = shift(dec1, 7)
+                for sid, e in exc.items():
+                    t = e.get(dec1)
+                    if t is None:
+                        continue
+                    # Genuine if the service has the same exception a week later or on a neighbouring day.
+                    if t in (e.get(week_later), e.get(shift(dec1, -1)), e.get(shift(dec1, 1))):
+                        continue
+                    if t == 2 and e.get(week_later) == 1 and sid not in cal:
+                        e[dec1] = 1  # date-list service: the bogus removal overwrote a real "runs" date
+                    else:
+                        del e[dec1]
+                    changes.append((sid, dec1, t, e.get(dec1)))
+
+        # 31 Dec: First and Stagecoach treat New Year's Eve exactly like Christmas Eve
+        # (checked against their TransXChange, Dec 2026), and Christmas Eve converts correctly.
+        if dec24 in dates and dec31 <= feed_end:
+            n24 = sum(1 for e in exc.values() if dec24 in e)
+            n31 = sum(1 for e in exc.values() if dec31 in e)
+            fire = n24 >= 50 and n31 < n24 / 2
+            notes.append(f"{year}-12-31: {n31} exceptions against {n24} on Christmas Eve: "
+                         + ("New Year's Eve missing, copying Christmas Eve" if fire else "looks normal"))
+            if fire:
+                for sid, e in exc.items():
+                    if dec24 in e and dec31 not in e:
+                        e[dec31] = e[dec24]
+                        changes.append((sid, dec31, None, e[dec31]))
+    return changes, notes
+
+
+# --- superseded timetable versions ------------------------------------------
+#
+# Operators (First, notably) publish each new timetable version with no end
+# date: a term timetable, then Christmas versions from 20 and 27 Dec, then a new
+# term timetable from 3 Jan. In TransXChange a newer version replaces the older
+# one from its start date, but BODS gives every open-ended version its own
+# calendar running 9 months from its start, so all of them run at once
+# (in the 2026-11-27 feed, four First timetables on the same route on 5 Jan).
+# BODS's 9-month end date is the signature of "no end date given", so only
+# those calendars are cut short, at the day before the route's next version.
+
+def months_later(day: int, months: int) -> dt.date:
+    d = dt.date(day // 10000, day // 100 % 100, day % 100)
+    y, m = divmod(d.month - 1 + months, 12)
+    y, m = d.year + y, m + 1
+    last = (dt.date(y + m // 12, m % 12 + 1, 1) - dt.timedelta(days=1)).day
+    return dt.date(y, m, min(d.day, last))
+
+
+def open_ended(c: dict) -> bool:
+    """A calendar whose end BODS filled in as start + 9 months (allowing a few days' slack)."""
+    end = int(c["end_date"])
+    target = months_later(int(c["start_date"]), 9)
+    return abs((dt.date(end // 10000, end // 100 % 100, end % 100) - target).days) <= 3
+
+
+def version_end_caps(route_services: dict[str, set[str]], cal: dict,
+                     exc: dict[str, dict[int, int]]) -> dict[tuple[str, str], int]:
+    """(route_id, service_id) -> last day that service should run on that route.
+
+    `route_services` maps each route to the services its trips use. A route's
+    versions are the start dates of its calendars; a version is superseded by
+    the route's next version only if BODS gave it the open-ended 9-month end.
+    A date-list service (no calendar row) belongs to the latest version that
+    started on or before its first listed date, and is cut off with it.
+    """
+    caps = {}
+    for route, sids in route_services.items():
+        starts = sorted({int(cal[s]["start_date"]) for s in sids if s in cal})
+        unbounded = {int(cal[s]["start_date"]) for s in sids if s in cal and open_ended(cal[s])}
+        for s in sids:
+            if s in cal:
+                start = int(cal[s]["start_date"])
+                if start not in unbounded or not open_ended(cal[s]):
+                    continue
+            else:
+                listed = [d for d, t in exc.get(s, {}).items() if t == 1]
+                own = [v for v in starts if listed and v <= min(listed)]
+                if not own or own[-1] not in unbounded:
+                    continue
+                start = own[-1]
+            later = [d for d in starts if d > start]
+            if later:
+                caps[(route, s)] = shift(later[0], -1)
+    return caps
+
+
+def date_list_caps(route_services: dict[str, set[str]], cal: dict, exc: dict[str, dict[int, int]],
+                   journeys: dict[tuple[str, str], set]) -> dict[tuple[str, str], int]:
+    """Cut-offs for date-list services replaced by a newer date list on the same route.
+
+    Routes that run only on listed dates (school buses) have no calendar
+    versions to go by. A newer list replaces an older one when it repeats the
+    older one's journeys (`journeys[(route, service)]` = set of (stops, start
+    time)) and lists some of the same days; the older list then ends the day
+    before the newer one starts.
+    """
+    caps = {}
+    for route, sids in route_services.items():
+        lists = {s: sorted(d for d, t in exc.get(s, {}).items() if t == 1) for s in sids if s not in cal}
+        lists = {s: d for s, d in lists.items() if d}
+        for old, old_days in lists.items():
+            for new, new_days in lists.items():
+                first = new_days[0]
+                if first <= old_days[0] or not journeys.get((route, old), set()) & journeys.get((route, new), set()):
+                    continue
+                if {d for d in old_days if d >= first} & set(new_days):
+                    caps[(route, old)] = min(caps.get((route, old), 99991231), shift(first, -1))
+    return caps
+
+
 # --- build ----------------------------------------------------------------
 
 def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, today: dt.date) -> dict:
-    today_i = int(today.strftime("%Y%m%d"))
+    # Keep yesterday's service day too: its trips can run past midnight into today.
+    since_i = ymd(today - dt.timedelta(days=1))
     zf = zipfile.ZipFile(gtfs_path)
 
     agencies = {}  # gtfs agency_id -> (id, noc, name)
@@ -244,15 +416,19 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
                                      r["route_short_name"], r["route_long_name"])
 
     cal = {r["service_id"]: r for r in read_csv(zf, "calendar.txt")}
-    exc = defaultdict(list)
+    exc: dict[str, dict[int, int]] = defaultdict(dict)  # last row wins, as before
     for r in read_csv(zf, "calendar_dates.txt"):
-        exc[r["service_id"]].append((int(r["date"]), int(r["exception_type"])))
+        exc[r["service_id"]][int(r["date"])] = int(r["exception_type"])
+    # Before anything reads the exceptions or drops past dates.
+    cal_changes, cal_notes = fix_bods_calendar(cal, exc)
+    for note in cal_notes:
+        log(f"calendar check: {note}")
 
     def service_alive(sid: str) -> bool:
         c = cal.get(sid)
-        if c and int(c["end_date"]) >= today_i:
+        if c and int(c["end_date"]) >= since_i:
             return True
-        return any(d >= today_i and t == 1 for d, t in exc.get(sid, ()))
+        return any(d >= since_i and t == 1 for d, t in exc.get(sid, {}).items())
 
     cand_trips = {r["trip_id"]: r for r in read_csv(zf, "trips.txt")
                   if r["route_id"] in routes and service_alive(r["service_id"])}
@@ -312,7 +488,35 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
 
     # --- assign ids -------------------------------------------------------
     stop_ids = {atco: i for i, atco in enumerate(sorted({s for rows in trips.values() for _, s, *_ in rows}), 1)}
-    service_ids = {gid: i for i, gid in enumerate(sorted({cand_trips[t]["service_id"] for t in trips}), 1)}
+    route_services = defaultdict(set)
+    for t in cand_trips.values():
+        route_services[t["route_id"]].add(t["service_id"])
+    caps = version_end_caps(route_services, cal, exc)
+    journeys = defaultdict(set)  # (route, service) -> {(stops, start time)}
+    for tid, rows in trips.items():
+        t = cand_trips[tid]
+        journeys[(t["route_id"], t["service_id"])].add((tuple(s for _, s, *_ in rows), rows[0][3]))
+    for key, cap in date_list_caps(route_services, cal, exc, journeys).items():
+        caps.setdefault(key, cap)
+    # Dates the calendar fix added (New Year's Eve copied from Christmas Eve) survive a cut-off:
+    # BODS dropped the newer Christmas version's own New Year's Eve, so these are the only ones.
+    protected = {(gid, day) for gid, day, _, new in cal_changes if new == 1}
+
+    def service_key(t: dict) -> tuple[str, int]:  # (gtfs service, last day on this route; 0 = as given)
+        return t["service_id"], caps.get((t["route_id"], t["service_id"]), 0)
+
+    service_ids = {k: i for i, k in enumerate(sorted({service_key(cand_trips[t]) for t in trips}), 1)}
+    log(f"superseded timetable versions cut short: {len({r for r, _ in caps})} routes, "
+        f"{sum(1 for _, cap in service_ids if cap)} services")
+    used_gids = {gid for gid, _ in service_ids}
+    kind = {1: "runs", 2: "removed", None: "nothing"}
+    fixes = defaultdict(int)
+    for gid, day, old, new in cal_changes:
+        if gid in used_gids and day >= since_i:
+            fixes[day] += 1
+            log(f"  calendar fix: service {gid} on {day}: {kind[old]} -> {kind[new]}")
+    fixes_note = "; ".join(f"{d}: {n} services" for d, n in sorted(fixes.items())) or "none"
+    log(f"calendar fixes kept in this build: {fixes_note}")
     patterns: dict[tuple, int] = {}
     timings: dict[tuple, int] = {}
     blocks: dict[str, int] = {}
@@ -328,7 +532,7 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
         tkey = (pid, tuple((a - start, d - start) for _, _, a, d, _, _ in rows))
         tmid = timings.setdefault(tkey, len(timings) + 1)
         blk = blocks.setdefault(t["block_id"], len(blocks) + 1) if t.get("block_id") else None
-        trip_rows.append((len(trip_rows) + 1, pid, tmid, service_ids[t["service_id"]],
+        trip_rows.append((len(trip_rows) + 1, pid, tmid, service_ids[service_key(t)],
                           t.get("trip_headsign") or "", start, blk, t.get("vehicle_journey_code") or None))
 
     # --- write ------------------------------------------------------------
@@ -349,13 +553,15 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
     db.executemany("INSERT INTO stops VALUES (?,?,?,?,?,?,?,?,?,?)", stop_rows)
 
     days_cols = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-    for gid, sid in service_ids.items():
+    for (gid, cap), sid in service_ids.items():
         c = cal.get(gid)
         days = sum(1 << i for i, d in enumerate(days_cols) if c and c[d] == "1")
+        end = min(int(c["end_date"]), cap) if c and cap else int(c["end_date"]) if c else 0
         db.execute("INSERT INTO services VALUES (?,?,?,?)",
-                   (sid, days, int(c["start_date"]) if c else 0, int(c["end_date"]) if c else 0))
+                   (sid, days, int(c["start_date"]) if c else 0, end))
         db.executemany("INSERT OR REPLACE INTO service_exceptions VALUES (?,?,?)",
-                       [(sid, d, ty) for d, ty in exc.get(gid, ()) if d >= today_i - 1])
+                       [(sid, d, ty) for d, ty in exc.get(gid, {}).items()
+                        if d >= since_i and (not cap or d <= cap or (gid, d) in protected)])
 
     db.executemany("INSERT INTO shapes VALUES (?,?)",
                    [(sid, b"".join(struct.pack("<ii", round(la * 1e5), round(lo * 1e5)) for la, lo in pts))
@@ -381,7 +587,8 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
         feed_version = next(read_csv(zf, "feed_info.txt"), {}).get("feed_version", "")
     meta = {"version": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M"),
             "built_for": today.isoformat(), "feed_version": feed_version,
-            "nocs": ",".join(nocs), "bbox": ",".join(map(str, bbox)), "schema": SCHEMA_VERSION}
+            "nocs": ",".join(nocs), "bbox": ",".join(map(str, bbox)), "schema": SCHEMA_VERSION,
+            "calendar_fixes": fixes_note}
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
     db.commit()
     db.execute("VACUUM")

@@ -5,7 +5,7 @@
         Prints a new private key (put it in the repo secret DB_SIGNING_KEY)
         and its public key (paste it into the app's timetable_sync.dart).
 
-    DB_SIGNING_KEY=... python sign.py sign sheffield.sqlite.gz --meta meta.json --out-dir dist
+    DB_SIGNING_KEY=... python sign.py sign sheffield-202612011500.sqlite.gz --meta meta.json --out-dir dist
         Writes <file>.sig (raw 64-byte Ed25519 signature over the file) and
         manifest.json, which is also signed (manifest.json.sig).
 """

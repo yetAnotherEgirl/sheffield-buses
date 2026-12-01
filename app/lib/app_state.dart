@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -35,7 +35,15 @@ class AppState extends ChangeNotifier {
 
   late SharedPreferences _prefs;
 
+  /// Android keeps the app alive in the background for days, so a new
+  /// timetable is also looked for when the app comes back to the foreground.
+  /// The check downloads only the small signed manifest unless it has changed.
+  static const recheckAfter = Duration(hours: 3);
+  DateTime? _lastCheck;
+  AppLifecycleListener? _lifecycle;
+
   Future<void> init() async {
+    _lifecycle = AppLifecycleListener(onResume: onResume);
     _prefs = await SharedPreferences.getInstance();
     favourites = (_prefs.getStringList(_favName) ?? const []).toSet();
     hiddenOperators = (_prefs.getStringList(_filterName) ?? const []).toSet();
@@ -62,10 +70,19 @@ class AppState extends ChangeNotifier {
     await old?.close();
   }
 
+  /// Called when the app returns to the foreground.
+  void onResume({DateTime? now}) {
+    final last = _lastCheck;
+    if (last == null || (now ?? DateTime.now()).difference(last) >= recheckAfter) {
+      updateTimetable(); // in the background; the open timetable stays usable meanwhile
+    }
+  }
+
   /// Downloads a newer timetable if there is one.
   Future<void> updateTimetable() async {
     if (updating) return;
     updating = true;
+    _lastCheck = DateTime.now();
     timetableError = null;
     notifyListeners();
     try {
@@ -111,5 +128,11 @@ class AppState extends ChangeNotifier {
     if (!hiddenOperators.remove(noc)) hiddenOperators.add(noc);
     await _prefs.setStringList(_filterName, hiddenOperators.toList());
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _lifecycle?.dispose();
+    super.dispose();
   }
 }

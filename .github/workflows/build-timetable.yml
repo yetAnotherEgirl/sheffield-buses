@@ -13,7 +13,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # BODS feeds only hold dates from their own publish date onwards. A feed made
+  # after Christmas Eve no longer has the Christmas Eve rows that build_db.py
+  # copies to New Year's Eve (BODS writes New Year's Eve as 1 Dec), so a
+  # scheduled build in 25-31 Dec would republish a wrong New Year's Eve.
+  # Phones keep the previous week's build instead. Manual runs always build.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.when.outputs.build }}
+    steps:
+      - id: when
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%m)" = "12" ] && [ "$(date -u +%-d)" -ge 25 ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping the scheduled build between 25 and 31 December; the 20 December build stays published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: gate
+    if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -46,12 +67,22 @@ jobs:
       - name: Test database
         run: TIMETABLE_DB=build/sheffield.sqlite pytest -q -s pipeline/tests
 
+      # Looks six weeks ahead for empty days and duplicated journeys. Problems
+      # don't stop publishing (an older timetable is usually worse); the last
+      # step fails the run afterwards so GitHub emails the repo owner.
+      - name: Check the coming weeks
+        id: lookahead
+        run: python pipeline/check_db.py build/sheffield.sqlite --days 42 --github
+
       - name: Compress and sign
         env:
           DB_SIGNING_KEY: ${{ secrets.DB_SIGNING_KEY }}
         run: |
+          # A new name per build, so publishing never overwrites a file a phone may be downloading.
+          version=$(python -c "import json; print(json.load(open('build/meta.json'))['version'])")
           gzip -9 -n build/sheffield.sqlite
-          python pipeline/sign.py sign build/sheffield.sqlite.gz --meta build/meta.json --out-dir dist
+          mv build/sheffield.sqlite.gz "build/sheffield-$version.sqlite.gz"
+          python pipeline/sign.py sign "build/sheffield-$version.sqlite.gz" --meta build/meta.json --out-dir dist
 
       - name: Publish release
         env:
@@ -60,4 +91,21 @@ jobs:
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --title "Timetable database" --latest=false \
               --notes "Built automatically every week from the Bus Open Data Service. The app downloads these files."
-          gh release upload "$RELEASE_TAG" dist/* --clobber
+          # Data first, manifest last: the manifest only ever names a file that is already there.
+          gh release upload "$RELEASE_TAG" dist/sheffield-*.sqlite.gz dist/sheffield-*.sqlite.gz.sig --clobber
+          gh release upload "$RELEASE_TAG" dist/manifest.json.sig dist/manifest.json --clobber
+          # Keep the previous build for phones that read the old manifest moments ago; remove older ones
+          # (and the unversioned name used before December 2026).
+          assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          old=$(echo "$assets" | grep -E '^sheffield-[0-9]{12}\.sqlite\.gz$' | sort -r | tail -n +3 || true)
+          echo "$assets" | grep -qx 'sheffield.sqlite.gz' && old="$old sheffield.sqlite.gz"
+          for f in $old; do
+            gh release delete-asset "$RELEASE_TAG" "$f" -y
+            gh release delete-asset "$RELEASE_TAG" "$f.sig" -y || true
+          done
+
+      - name: Report timetable problems
+        if: steps.lookahead.outputs.problems == 'true'
+        run: |
+          echo "::error::The published timetable has problem days coming up; see the run summary."
+          exit 1

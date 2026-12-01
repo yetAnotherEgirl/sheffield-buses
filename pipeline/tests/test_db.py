@@ -14,7 +14,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_db import project_stops, simplify  # noqa: E402
+from build_db import (date_list_caps, fix_bods_calendar, project_stops, shift, simplify,  # noqa: E402
+                      version_end_caps)
+from check_db import look_ahead  # noqa: E402
 
 DB_PATH = os.environ.get("TIMETABLE_DB")
 needs_db = pytest.mark.skipif(not DB_PATH, reason="set TIMETABLE_DB to a built database")
@@ -54,6 +56,144 @@ def test_projection_handles_out_and_back_route():
     unit = 0.001 * 111_320 * math.cos(math.radians(53.38))  # metres between shape points
     expected = [2, 10, 18, 24, 32, 38]  # return-leg stops must land on the return leg
     assert d == pytest.approx([e * unit for e in expected], abs=1.0)
+
+
+# --- BODS calendar corrections (no database needed) -------------------------
+
+def _weekdays(start: str, end: str) -> list[int]:
+    d, out = dt.date.fromisoformat(start), []
+    while d <= dt.date.fromisoformat(end):
+        if d.weekday() < 5:
+            out.append(int(d.strftime("%Y%m%d")))
+        d += dt.timedelta(days=1)
+    return out
+
+
+def _bugged_feed(n_regular: int = 60):
+    """A small feed shaped like BODS Yorkshire 2026-11-27: regular services carry the
+    bank holidays plus a bogus removal on 1 Dec (their 'not on New Year's Eve')."""
+    cal, exc = {}, {}
+    holidays = [20261224, 20261225, 20261226, 20261228, 20270101]
+    for i in range(n_regular):
+        cal[f"reg{i}"] = {"start_date": "20261127", "end_date": "20270827"}
+        exc[f"reg{i}"] = {d: 2 for d in [20261201, *holidays]}
+    return cal, exc
+
+
+def test_shift_crosses_month_and_year_ends():
+    assert shift(20261201, -1) == 20261130
+    assert shift(20270101, -1) == 20261231
+    assert shift(20261224, 7) == 20261231
+
+
+def test_bogus_1_dec_removal_is_deleted_from_calendar_services():
+    cal, exc = _bugged_feed()
+    changes, notes = fix_bods_calendar(cal, exc)
+    assert 20261201 not in exc["reg0"]
+    assert exc["reg0"][20261231] == 2  # New Year's Eve now follows Christmas Eve
+    assert any("bug detected" in n for n in notes)
+
+
+def test_date_list_service_gets_its_1_dec_run_back():
+    cal, exc = _bugged_feed()
+    school = {d: 1 for d in _weekdays("2026-11-27", "2026-12-18")}
+    school[20261201] = 2  # the bogus removal replaced the real "runs" row
+    exc["school"] = school  # no calendar row: a date list
+    fix_bods_calendar(cal, exc)
+    assert exc["school"][20261201] == 1
+
+
+def test_genuine_patterns_are_kept():
+    cal, exc = _bugged_feed()
+    # removed every Tuesday (a genuine weekly pattern)
+    cal["tues_off"] = {"start_date": "20261127", "end_date": "20270827"}
+    exc["tues_off"] = {20261201: 2, 20261208: 2, 20261215: 2}
+    # school-holiday-only service: removed on every school day
+    cal["hols"] = {"start_date": "20261127", "end_date": "20270827"}
+    exc["hols"] = {d: 2 for d in _weekdays("2026-11-27", "2026-12-18")}
+    # coach that runs on a few listed consecutive dates
+    exc["coach"] = {20261130: 1, 20261201: 1, 20261202: 1}
+    fix_bods_calendar(cal, exc)
+    assert exc["tues_off"][20261201] == 2
+    assert exc["hols"][20261201] == 2
+    assert exc["coach"][20261201] == 1
+
+
+def test_new_years_eve_copies_christmas_eve_without_overwriting():
+    cal, exc = _bugged_feed()
+    exc["nye_special"] = {20261224: 1}       # holiday-only journeys on Christmas Eve (and NYE)
+    exc["has_nye"] = {20261224: 2, 20261231: 1}  # an explicit 31 Dec row wins
+    fix_bods_calendar(cal, exc)
+    assert exc["nye_special"][20261231] == 1
+    assert exc["has_nye"][20261231] == 1
+
+
+def test_no_change_when_the_feed_looks_normal():
+    cal, exc = _bugged_feed(n_regular=5)  # too few one-off 1 Dec exceptions to be the bug
+    for i in range(40):
+        cal[f"ok{i}"] = {"start_date": "20261127", "end_date": "20270827"}
+        exc[f"ok{i}"] = {20261224: 2, 20261231: 2}  # New Year's Eve converted correctly
+    before = {k: dict(v) for k, v in exc.items()}
+    changes, _ = fix_bods_calendar(cal, exc)
+    assert changes == [] and exc == before
+
+
+def test_look_ahead_flags_empty_days_and_duplicates():
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE services (id INTEGER PRIMARY KEY, days INTEGER, start_date INTEGER, end_date INTEGER);
+        CREATE TABLE service_exceptions (service_id INTEGER, date INTEGER, type INTEGER);
+        CREATE TABLE agencies (id INTEGER PRIMARY KEY, noc TEXT);
+        CREATE TABLE routes (id INTEGER PRIMARY KEY, agency_id INTEGER, short_name TEXT);
+        CREATE TABLE patterns (id INTEGER PRIMARY KEY, route_id INTEGER);
+        CREATE TABLE trips (id INTEGER PRIMARY KEY, pattern_id INTEGER, service_id INTEGER, start_time INTEGER);
+        INSERT INTO agencies VALUES (1, 'FSYO');
+        INSERT INTO routes VALUES (1, 1, '52'), (2, 1, '7');
+        INSERT INTO patterns VALUES (1, 1), (2, 2);
+        INSERT INTO services VALUES (1, 127, 20261101, 20270101), (2, 127, 20261215, 20270101),
+                                    (3, 127, 20261101, 20261207);  -- route 7's timetable ends early
+        INSERT INTO service_exceptions VALUES (1, 20261208, 2);
+    """)
+    # service 1: a bus every 30 minutes; service 2 (from 15 Dec) repeats exactly the same journeys
+    db.executemany("INSERT INTO trips (pattern_id, service_id, start_time) VALUES (1, ?, ?)",
+                   [(s, 6 * 3600 + 1800 * k) for s in (1, 2) for k in range(34)])
+    db.executemany("INSERT INTO trips (pattern_id, service_id, start_time) VALUES (2, 3, ?)",
+                   [(7 * 3600 + 3600 * k,) for k in range(12)])
+    rows = {r["day"]: r for r in look_ahead(db, dt.date(2026, 12, 1), 21)}
+    assert rows[dt.date(2026, 12, 8)]["problems"][0].startswith("FSYO: only 0 trips")
+    assert any("duplicated" in p for p in rows[dt.date(2026, 12, 15)]["problems"])
+    assert rows[dt.date(2026, 12, 2)]["problems"] == []
+    assert rows[dt.date(2026, 12, 10)]["problems"] == ["FSYO: no trips on route 7"]
+
+
+def _cal(start: str, end: str) -> dict:
+    return {"start_date": start, "end_date": end}
+
+
+def test_open_ended_versions_end_when_the_next_one_starts():
+    cal = {"term": _cal("20261127", "20270827"),      # BODS's 9-month end: no end date given
+           "xmas": _cal("20261220", "20270920"),
+           "jan": _cal("20270103", "20271003"),
+           "fixed": _cal("20261127", "20261218")}     # operator's own end date: left alone
+    exc = {"xmas_days": {20261221: 1, 20261222: 1}}   # Christmas weekdays as a date list
+    caps = version_end_caps({"r": {"term", "xmas", "jan", "fixed", "xmas_days"}}, cal, exc)
+    assert caps == {("r", "term"): 20261219, ("r", "xmas"): 20270102, ("r", "xmas_days"): 20270102}
+
+
+def test_versions_only_compete_within_a_route():
+    cal = {"a": _cal("20261127", "20270827"), "b": _cal("20270103", "20271003")}
+    assert version_end_caps({"r1": {"a"}, "r2": {"b"}}, cal, {}) == {}
+
+
+def test_newer_school_date_list_replaces_the_older_one():
+    j = {("r", "old_mon_thu"): {(("s1", "s2"), 27000)}, ("r", "old_fri"): {(("s1", "s2"), 27000)},
+         ("r", "new_mon_thu"): {(("s1", "s2"), 27000)}, ("r", "other"): {(("s9",), 30000)}}
+    exc = {"old_mon_thu": {20261130: 1, 20270104: 1, 20270105: 1},
+           "old_fri": {20261127: 1, 20270108: 1},
+           "new_mon_thu": {20270104: 1, 20270105: 1},
+           "other": {20270104: 1}}               # different journeys: not a replacement
+    caps = date_list_caps({"r": set(exc)}, {}, exc, j)
+    assert caps == {("r", "old_mon_thu"): 20270103}  # Fridays share no days with it, so they stay
 
 
 # --- built database --------------------------------------------------------

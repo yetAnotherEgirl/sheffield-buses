@@ -26,6 +26,7 @@ app/        Flutter app (lib/data, lib/live, lib/ui)
 # timetable database
 .venv/bin/python pipeline/build_db.py --gtfs yorkshire.zip --naptan naptan.csv --out sheffield.sqlite
 TIMETABLE_DB=sheffield.sqlite .venv/bin/pytest pipeline/tests
+.venv/bin/python pipeline/check_db.py sheffield.sqlite   # empty days, duplicates, missing routes in the next 6 weeks
 
 # app
 cd app
