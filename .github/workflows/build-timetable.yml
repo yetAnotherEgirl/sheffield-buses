@@ -4,41 +4,54 @@ on:
   schedule:
     - cron: "30 6 * * 0"   # Sundays 06:30 UTC (BODS refreshes its GTFS around 05:45)
   workflow_dispatch:
+    inputs:
+      force:
+        description: >-
+          Publish even if New Year's Eve would be wrong. Only needed from 25 to 31 December
+          (or if the feed has lost its Christmas Eve rows); see the run summary.
+        type: boolean
+        default: false
 
 permissions:
-  contents: write          # needed to publish the release asset
+  contents: read
 
+# One run at a time, never cancelled midway: publishing swaps the live manifest.
 concurrency:
   group: build-timetable
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: timetable-latest
+
 jobs:
-  # BODS feeds only hold dates from their own publish date onwards. A feed made
-  # after Christmas Eve no longer has the Christmas Eve rows that build_db.py
-  # copies to New Year's Eve (BODS writes New Year's Eve as 1 Dec), so a
-  # scheduled build in 25-31 Dec would republish a wrong New Year's Eve.
-  # Phones keep the previous week's build instead. Manual runs always build.
+  # BODS writes New Year's Eve as 1 Dec, and build_db.py rebuilds 31 Dec from
+  # the feed's Christmas Eve rows. Feeds start on their publish date, so a build
+  # made 25-31 Dec can't do that: scheduled runs skip it, manual runs need
+  # force. Details in .github/scripts/build-gate.sh; the build job checks the
+  # feed itself as well (check_new_years_eve.py).
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       build: ${{ steps.when.outputs.build }}
+      forced: ${{ steps.when.outputs.forced }}
     steps:
+      - uses: actions/checkout@v4
       - id: when
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%m)" = "12" ] && [ "$(date -u +%-d)" -ge 25 ]; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping the scheduled build between 25 and 31 December; the 20 December build stays published." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: .github/scripts/build-gate.sh
 
   build:
     needs: gate
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      RELEASE_TAG: timetable-latest
+    permissions:
+      contents: write          # needed to publish the release asset
     steps:
       - uses: actions/checkout@v4
 
@@ -58,20 +71,51 @@ jobs:
           curl -fsSL --retry 3 -o input/naptan.csv \
             "https://naptan.api.dft.gov.uk/v1/access-nodes?dataFormat=csv&atcoAreaCodes=370"
 
+      # The live timetable, verified as a phone would: compared against by the
+      # New Year's Eve check, and handed to build_db.py once it accepts
+      # --previous-db. Missing on the very first run, so it may fail.
+      - name: Fetch the published timetable
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH_RETRIES: "2"
+        run: |
+          file=$(.github/scripts/publish-timetable.sh fetch-live input/previous)
+          gzip -dc "input/previous/$file" > input/previous.sqlite
+          echo "Published now: $file"
+
       - name: Build database
         run: |
           mkdir -p build
+          args=()
+          if [ -f input/previous.sqlite ] && python pipeline/build_db.py --help | grep -q -- --previous-db; then
+            args+=(--previous-db input/previous.sqlite)
+          fi
           python pipeline/build_db.py --gtfs input/yorkshire.zip --naptan input/naptan.csv \
-            --out build/sheffield.sqlite --meta-out build/meta.json
+            --out build/sheffield.sqlite --meta-out build/meta.json "${args[@]}"
 
       - name: Test database
         run: TIMETABLE_DB=build/sheffield.sqlite pytest -q -s pipeline/tests
 
+      # Stops the run before publishing if New Year's Eve would be wrong
+      # (unless forced): see .github/scripts/check_new_years_eve.py.
+      - name: Check New Year's Eve
+        env:
+          FORCED: ${{ needs.gate.outputs.forced }}
+        run: |
+          args=(--feed input/yorkshire.zip --meta build/meta.json --github)
+          [ ! -f input/previous/manifest.json ] || args+=(--published-manifest input/previous/manifest.json)
+          [ "$FORCED" != true ] || args+=(--force)
+          python .github/scripts/check_new_years_eve.py "${args[@]}"
+
       # Looks six weeks ahead for empty days and duplicated journeys. Problems
-      # don't stop publishing (an older timetable is usually worse); the last
-      # step fails the run afterwards so GitHub emails the repo owner.
+      # don't stop publishing (an older timetable is usually worse), and neither
+      # does a crash of the check itself; "Report timetable problems" fails the
+      # run afterwards so GitHub emails the repo owner.
       - name: Check the coming weeks
         id: lookahead
+        continue-on-error: true
         run: python pipeline/check_db.py build/sheffield.sqlite --days 42 --github
 
       - name: Compress and sign
@@ -84,28 +128,55 @@ jobs:
           mv build/sheffield.sqlite.gz "build/sheffield-$version.sqlite.gz"
           python pipeline/sign.py sign "build/sheffield-$version.sqlite.gz" --meta build/meta.json --out-dir dist
 
+      # Uploads the new file, then swaps the manifest in by renaming, verifies
+      # everything as a phone would, and prunes old files. See the script.
       - name: Publish release
+        id: publish
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BACKUP_DIR: ${{ runner.temp }}/timetable-backup
+        run: .github/scripts/publish-timetable.sh publish dist
+
+      # If publishing failed or was cancelled part way, make sure a valid
+      # manifest is live (the old one, or the new one if it got that far).
+      - name: Repair release
+        if: always() && (steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled')
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BACKUP_DIR: ${{ runner.temp }}/timetable-backup
+        run: .github/scripts/publish-timetable.sh repair dist
+
+      # check_db.py may report non-blocking warnings as `warnings=` (true, or
+      # text, one per line). Shown as annotations; they don't fail the run.
+      - name: Report timetable warnings
+        if: >-
+          !cancelled() && steps.lookahead.outputs.warnings != ''
+          && steps.lookahead.outputs.warnings != 'false'
+        env:
+          WARNINGS: ${{ steps.lookahead.outputs.warnings }}
         run: |
-          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
-            gh release create "$RELEASE_TAG" --title "Timetable database" --latest=false \
-              --notes "Built automatically every week from the Bus Open Data Service. The app downloads these files."
-          # Data first, manifest last: the manifest only ever names a file that is already there.
-          gh release upload "$RELEASE_TAG" dist/sheffield-*.sqlite.gz dist/sheffield-*.sqlite.gz.sig --clobber
-          gh release upload "$RELEASE_TAG" dist/manifest.json.sig dist/manifest.json --clobber
-          # Keep the previous build for phones that read the old manifest moments ago; remove older ones
-          # (and the unversioned name used before December 2026).
-          assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
-          old=$(echo "$assets" | grep -E '^sheffield-[0-9]{12}\.sqlite\.gz$' | sort -r | tail -n +3 || true)
-          echo "$assets" | grep -qx 'sheffield.sqlite.gz' && old="$old sheffield.sqlite.gz"
-          for f in $old; do
-            gh release delete-asset "$RELEASE_TAG" "$f" -y
-            gh release delete-asset "$RELEASE_TAG" "$f.sig" -y || true
-          done
+          if [ "$WARNINGS" = true ]; then
+            echo "::warning::The timetable check has warnings; see the run summary."
+          else
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::warning::$line"; fi
+            done <<< "$WARNINGS"
+          fi
 
       - name: Report timetable problems
-        if: steps.lookahead.outputs.problems == 'true'
+        if: >-
+          !cancelled() && (steps.lookahead.outputs.problems == 'true'
+          || steps.lookahead.outcome == 'failure')
+        env:
+          OUTCOME: ${{ steps.lookahead.outcome }}
         run: |
-          echo "::error::The published timetable has problem days coming up; see the run summary."
+          if [ "$OUTCOME" = failure ]; then
+            echo "::error::The look-ahead check (pipeline/check_db.py) crashed; the timetable was published unchecked."
+          else
+            echo "::error::The timetable built in this run has problem days coming up; see the run summary."
+          fi
           exit 1
