@@ -52,13 +52,25 @@ class _RouteSheetState extends State<RouteSheet> {
   @override
   void didUpdateWidget(RouteSheet old) {
     super.didUpdateWidget(old);
-    if (old.variants.first.route != route || old.app.bods != widget.app.bods) {
-      _live
-        ..removeListener(_onLive)
-        ..dispose();
+    // widget.app is the same AppState object as old.app, so compare with what
+    // the live tracker was built from. After a timetable swap the map hands
+    // over the same route re-read from the new database (route ids change
+    // between builds, so compare by operator and number).
+    if (identical(old.variants, widget.variants) && identical(_live.bods, widget.app.bods)) return;
+    final before = old.variants.first.route;
+    final sameRoute = before.noc == route.noc && before.shortName == route.shortName;
+    if (!sameRoute) {
       _dir = 0;
-      _create();
+    } else if (!identical(old.variants, widget.variants)) {
+      // Stay on the direction being shown; the order of directions can change.
+      final shown = old.variants[_dir.clamp(0, old.variants.length - 1)].direction;
+      final i = widget.variants.indexWhere((v) => v.direction == shown);
+      _dir = i < 0 ? 0 : i;
     }
+    _live
+      ..removeListener(_onLive)
+      ..dispose();
+    _create();
   }
 
   void _onLive() {

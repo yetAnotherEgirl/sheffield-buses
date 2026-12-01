@@ -50,6 +50,18 @@ class TimetableSync {
     return jsonDecode(await f.readAsString()) as Map<String, dynamic>;
   }
 
+  /// Deletes the installed database and its manifest, so the next [update]
+  /// downloads the timetable again instead of trusting a file that turned out
+  /// to be unusable. The manifest goes first: if this is interrupted, the
+  /// next update still sees no matching manifest and downloads.
+  Future<void> discardInstalled() async {
+    final dir = await _dir();
+    for (final name in [_manifestName, dbName, '$dbName-journal', '$dbName-wal', '$dbName-shm', '$dbName.tmp']) {
+      final f = File(p.join(dir.path, name));
+      if (await f.exists()) await f.delete();
+    }
+  }
+
   /// Checks for a newer timetable and installs it. Returns the new database
   /// path if one was installed, or null if the installed one is current.
   Future<String?> update() async {

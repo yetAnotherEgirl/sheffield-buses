@@ -17,6 +17,7 @@ class StopSheet extends StatefulWidget {
     required this.onClose,
     required this.onLiveVehicles,
     required this.onHighlightRoutes,
+    this.clock,
   });
 
   final AppState app;
@@ -27,12 +28,18 @@ class StopSheet extends StatefulWidget {
   /// Called with the routes the user has picked, to draw them on the map.
   final ValueChanged<Set<RouteInfo>> onHighlightRoutes;
 
+  /// For tests: the time the board works from.
+  final DateTime Function()? clock;
+
   @override
   State<StopSheet> createState() => _StopSheetState();
 }
 
 class _StopSheetState extends State<StopSheet> {
   late StopBoard _board;
+
+  /// [AppState.generation] of the database [_board] reads from.
+  late int _boardGeneration;
   late final AppLifecycleListener _lifecycle;
   Timer? _tick;
   final Set<int> _routeFilter = {};
@@ -50,7 +57,12 @@ class _StopSheetState extends State<StopSheet> {
   }
 
   void _createBoard() {
-    _board = StopBoard(db: widget.app.db!, stop: widget.stop, bods: widget.app.bods)
+    final app = widget.app;
+    _boardGeneration = app.generation;
+    // The map hands over stops already resolved in the current timetable;
+    // resolving again guards against one read from an older build.
+    final stop = app.resolveStop(widget.stop) ?? widget.stop;
+    _board = StopBoard(db: app.db!, stop: stop, bods: app.bods, clock: widget.clock)
       ..addListener(_onBoard)
       ..start();
   }
@@ -58,16 +70,38 @@ class _StopSheetState extends State<StopSheet> {
   @override
   void didUpdateWidget(StopSheet old) {
     super.didUpdateWidget(old);
-    if (old.stop.id != widget.stop.id || old.app.bods != widget.app.bods || old.app.db != widget.app.db) {
-      _board.removeListener(_onBoard);
-      _board.dispose();
+    // widget.app is the same AppState object as old.app, so compare with what
+    // the board was actually built from. Stop ids change between timetable
+    // builds; the ATCO code does not.
+    final app = widget.app;
+    final stopChanged = old.stop.atco != widget.stop.atco;
+    final dbChanged = !identical(_board.db, app.db);
+    if (!stopChanged && !dbChanged && identical(_board.bods, app.bods)) return;
+    if (stopChanged) {
       _routeFilter.clear(); // the map clears its highlight when the stop changes
-      _createBoard();
+    } else if (dbChanged) {
+      // Same stop, new timetable: keep the picked routes, under their new ids.
+      final kept = [for (final id in _routeFilter) ?app.resolveRouteId(id, from: _boardGeneration)];
+      _routeFilter
+        ..clear()
+        ..addAll(kept);
     }
+    _board.removeListener(_onBoard);
+    _board.dispose();
+    _createBoard();
   }
 
   void _onBoard() {
     widget.onLiveVehicles(_board.liveVehicles);
+    // After a timetable swap a picked route may no longer call here; drop it
+    // rather than filter the list down to nothing.
+    if (_board.loaded && _routeFilter.isNotEmpty) {
+      final served = {for (final r in _board.routes) r.id};
+      if (!served.containsAll(_routeFilter)) {
+        _routeFilter.retainWhere(served.contains);
+        _emitHighlight();
+      }
+    }
     setState(() {});
   }
 
@@ -207,9 +241,15 @@ class _StopSheetState extends State<StopSheet> {
   /// Picks or unpicks a route: filters the list and highlights it on the map.
   void _toggleRoute(RouteInfo r, bool on) {
     setState(() => on ? _routeFilter.add(r.id) : _routeFilter.remove(r.id));
+    _emitHighlight();
+  }
+
+  void _emitHighlight() {
+    // The map looks routes up in the current timetable.
+    final app = widget.app;
     widget.onHighlightRoutes({
       for (final route in _board.routes)
-        if (_routeFilter.contains(route.id)) route,
+        if (_routeFilter.contains(route.id)) ?app.resolveRoute(route, from: _boardGeneration),
     });
   }
 

@@ -27,9 +27,11 @@ class OpenBusApp extends StatelessWidget {
         builder: (context, _) => switch (app.timetableState) {
           TimetableState.ready => MapScreen(app: app),
           TimetableState.loading => const _Splash(message: 'Downloading timetable…'),
+          // A retry (from the button, or on returning to the app) is running.
+          TimetableState.missing when app.updating => const _Splash(message: 'Downloading timetable…'),
           TimetableState.missing => _Splash(
               message: app.timetableError ?? 'Could not download the timetable.',
-              onRetry: app.updating ? null : app.updateTimetable,
+              onRetry: app.updateTimetable,
             ),
         },
       ),

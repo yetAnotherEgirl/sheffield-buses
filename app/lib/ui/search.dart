@@ -4,8 +4,12 @@ import '../app_state.dart';
 import '../data/models.dart';
 import 'style.dart';
 
+/// A route picked in search, with the [AppState.generation] of the timetable
+/// it was read from (a newer one may have been swapped in since).
+typedef PickedRoute = ({RouteInfo route, int generation});
+
 /// Searches routes ("52A") and stops ("High Street"). Returns the chosen
-/// [Stop] or [RouteInfo], or null if cancelled.
+/// [Stop] or [PickedRoute], or null if cancelled.
 class AppSearch extends SearchDelegate<Object?> {
   AppSearch(this.app) : super(searchFieldLabel: 'Bus number or stop name');
 
@@ -28,6 +32,7 @@ class AppSearch extends SearchDelegate<Object?> {
 
   Widget _results(BuildContext context) {
     final db = app.db;
+    final generation = app.generation;
     final q = query.trim();
     if (q.isEmpty || db == null) {
       return ListView(children: [
@@ -65,7 +70,7 @@ class AppSearch extends SearchDelegate<Object?> {
               subtitle: r.headsigns.isEmpty
                   ? null
                   : Text(r.headsigns.join(' ↔ '), maxLines: 1, overflow: TextOverflow.ellipsis),
-              onTap: () => close(context, r.route),
+              onTap: () => close(context, (route: r.route, generation: generation)),
             ),
           if (stops.isNotEmpty) header('Stops'),
           for (final s in stops) _stopTile(context, s),

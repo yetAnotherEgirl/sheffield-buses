@@ -35,9 +35,20 @@ class _MapScreenState extends State<MapScreen> {
   List<RouteVariant>? _route;
   List<VehiclePosition> _routeBuses = const [];
 
+  /// The route [_route] was read for, and the one being loaded (if any),
+  /// with the timetable generation each id belongs to.
+  ({RouteInfo route, int generation})? _routeShown;
+  ({RouteInfo route, int generation, bool fit})? _routeLoading;
+  int _routeRequest = 0;
+
   /// Routes picked in the stop panel, drawn on the map.
   List<RouteVariant> _highlight = const [];
+  Set<RouteInfo> _highlightWanted = const {};
+  int _highlightGeneration = 0;
   int _highlightRequest = 0;
+
+  /// Timetable generation everything above was resolved in.
+  late int _generation;
   LatLng? _me;
   double? _meAccuracy;
   StreamSubscription<Position>? _positionSub;
@@ -72,12 +83,20 @@ class _MapScreenState extends State<MapScreen> {
     return _stopMarkers;
   }
 
-  void _select(Stop s, {bool move = true}) {
+  void _select(Stop tapped, {bool move = true}) {
+    // Stops can come from lists read before a newer timetable was swapped
+    // in, where ids meant other stops: always use the current timetable's.
+    final s = app.resolveStop(tapped);
+    if (s == null) {
+      _snack('${tapped.title} is not in the current timetable');
+      return;
+    }
     _highlightRequest++; // drop any highlight still loading for the old stop
     setState(() {
       _selected = s;
       _buses = const [];
       _highlight = const [];
+      _highlightWanted = const {};
     });
     if (move) {
       final zoom = _map.camera.zoom < 16 ? 16.5 : _map.camera.zoom;
@@ -89,6 +108,8 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void initState() {
     super.initState();
+    _generation = app.generation;
+    app.addListener(_onApp);
     // Stop GPS updates in the background to save battery; resume when back.
     _lifecycle = AppLifecycleListener(
       onHide: _stopTracking,
@@ -99,6 +120,7 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   void dispose() {
+    app.removeListener(_onApp);
     _lifecycle.dispose();
     _stopTracking();
     super.dispose();
@@ -161,26 +183,98 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  Future<void> _search() async {
-    final result = await showSearch<Object?>(context: context, delegate: AppSearch(app));
-    if (result is Stop) {
-      _select(result);
-    } else if (result is RouteInfo) {
-      await _showRoute(result);
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// A newer timetable has been swapped in. Ids are renumbered by every
+  /// build, so look up again everything held from the previous one.
+  void _onApp() {
+    if (!mounted || app.generation == _generation) return;
+    _generation = app.generation;
+
+    final selected = _selected;
+    if (selected != null) {
+      final now = app.resolveStop(selected);
+      _highlightRequest++;
+      if (now == null) {
+        setState(() {
+          _selected = null;
+          _buses = const [];
+          _highlight = const [];
+          _highlightWanted = const {};
+        });
+        _snack('${selected.title} is no longer in the timetable');
+      } else {
+        setState(() => _selected = now);
+        // The stop panel keeps its picked routes; redraw them from the new timetable.
+        final wanted = {for (final r in _highlightWanted) ?app.resolveRoute(r, from: _highlightGeneration)};
+        _highlightRoutes(wanted);
+      }
+    }
+
+    final loading = _routeLoading, shown = _routeShown;
+    if (loading != null) {
+      _showRoute(loading.route, from: loading.generation, fit: loading.fit);
+    } else if (shown != null) {
+      _showRoute(shown.route, from: shown.generation, fit: false);
     }
   }
 
-  Future<void> _showRoute(RouteInfo route) async {
+  Future<void> _search() async {
+    final result = await showSearch<Object?>(context: context, delegate: AppSearch(app));
+    if (!mounted) return;
+    if (result is Stop) {
+      _select(result);
+    } else if (result case (:RouteInfo route, :int generation)) {
+      await _showRoute(route, from: generation);
+    }
+  }
+
+  /// Shows [route], read in timetable generation [from]. With [fit] (a new
+  /// route picked by the user) the map zooms to it; otherwise (the same
+  /// route re-read after a timetable swap) the view and panels stay as they are.
+  Future<void> _showRoute(RouteInfo route, {required int from, bool fit = true}) async {
     final db = app.db;
     if (db == null) return;
-    final variants = await db.routeVariants(route);
-    if (!mounted || variants.isEmpty) return;
+    final request = ++_routeRequest;
+    final current = app.resolveRoute(route, from: from);
+    if (current == null) {
+      _routeLoading = null;
+      if (!fit) _closeRoute();
+      _snack('Route ${route.shortName} is no longer in the timetable');
+      return;
+    }
+    final generation = app.generation;
+    _routeLoading = (route: current, generation: generation, fit: fit);
+    final List<RouteVariant> variants;
+    try {
+      variants = await db.routeVariants(current);
+    } catch (e) {
+      // A newer timetable replaced this one meanwhile; it has been re-requested.
+      if (request == _routeRequest) _routeLoading = null;
+      debugPrint('route load failed: $e');
+      return;
+    }
+    if (!mounted || request != _routeRequest) return; // a newer request (or a swap) won
+    _routeLoading = null;
+    if (variants.isEmpty) {
+      if (!fit) _closeRoute();
+      return;
+    }
+    _routeShown = (route: current, generation: generation);
+    if (!fit) {
+      setState(() => _route = variants);
+      return;
+    }
     setState(() {
       _route = variants;
       _routeBuses = const [];
       _selected = null;
       _buses = const [];
       _highlight = const [];
+      _highlightWanted = const {};
     });
     final points = [for (final v in variants) ...v.shape];
     if (points.length > 1) {
@@ -194,22 +288,36 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   /// Draws [routes] on the map. The view stays where it is.
+  /// [routes] are from the current timetable.
   Future<void> _highlightRoutes(Set<RouteInfo> routes) async {
     final db = app.db;
     final request = ++_highlightRequest;
+    _highlightWanted = routes;
+    _highlightGeneration = app.generation;
     if (db == null || routes.isEmpty) {
       setState(() => _highlight = const []);
       return;
     }
-    final variants = [for (final r in routes) ...await db.routeVariants(r)];
-    if (!mounted || request != _highlightRequest) return; // a newer tap won
+    final List<RouteVariant> variants;
+    try {
+      variants = [for (final r in routes) ...await db.routeVariants(r)];
+    } catch (e) {
+      debugPrint('highlight load failed: $e'); // replaced by a newer timetable meanwhile
+      return;
+    }
+    if (!mounted || request != _highlightRequest) return; // a newer tap (or a swap) won
     setState(() => _highlight = variants);
   }
 
-  void _closeRoute() => setState(() {
-        _route = null;
-        _routeBuses = const [];
-      });
+  void _closeRoute() {
+    _routeRequest++;
+    _routeShown = null;
+    _routeLoading = null;
+    setState(() {
+      _route = null;
+      _routeBuses = const [];
+    });
+  }
 
   void _favourites() {
     final favs = app.favouriteStops..sort((a, b) => a.title.compareTo(b.title));
@@ -245,9 +353,9 @@ class _MapScreenState extends State<MapScreen> {
         final route = _route;
         // Lines to draw: the searched-for route plus routes picked at a stop.
         final drawn = [...?route, ..._highlight];
-        final drawnStops = <int, (Stop, Color)>{
+        final drawnStops = <String, (Stop, Color)>{
           for (final v in drawn)
-            for (final st in v.stops) st.id: (st, operatorColor(v.route.noc)),
+            for (final st in v.stops) st.atco: (st, operatorColor(v.route.noc)),
         };
         return Scaffold(
           body: Stack(children: [
@@ -385,6 +493,7 @@ class _MapScreenState extends State<MapScreen> {
                     _selected = null;
                     _buses = const [];
                     _highlight = const [];
+                    _highlightWanted = const {};
                   });
                 },
                 onLiveVehicles: (v) => setState(() => _buses = v),
