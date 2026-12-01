@@ -625,43 +625,78 @@ def nye_needs_carrying(exc: dict[str, dict[int, int]], year: int, feed_start: in
 TripKey = tuple  # (noc, route short name, stop ATCO codes, first departure in seconds)
 
 
-def previous_day_status(path: str, nocs, day: int) -> tuple[Counter, Counter, str]:
+def previous_day_status(path: str, nocs, day: int, previous: bool = True) -> tuple[Counter, Counter, str, dict]:
     """Read a previously built database: how many trips per TripKey it has, and how
-    many of them run on `day` under the app's rule. Returns (running, total, version).
-    Raises ValueError if the database can't be used."""
+    many of them run on `day` under the app's rule.
+
+    Returns (running, total, version, journeys): `journeys` maps each running
+    TripKey to its running trips in full (route, stops, shape, timings...), so a
+    journey the new feed no longer has can be copied across. Raises ValueError
+    if the database can't be used; with previous=False (checking this build)
+    only if it can't be read."""
     try:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         meta = dict(con.execute("SELECT key, value FROM meta"))
         services = {sid: (bits, sd, ed) for sid, bits, sd, ed in
                     con.execute("SELECT id, days, start_date, end_date FROM services")}
         on_day = dict(con.execute("SELECT service_id, type FROM service_exceptions WHERE date = ?", (day,)))
+        stop_rows = {sid: row for sid, *row in con.execute(
+            "SELECT id, atco, naptan_code, name, indicator, locality, bearing, lat, lon, in_area FROM stops")}
         stops = defaultdict(list)
-        for pid, atco in con.execute("""SELECT ps.pattern_id, s.atco FROM pattern_stops ps
-                                        JOIN stops s ON s.id = ps.stop_id ORDER BY ps.pattern_id, ps.idx"""):
-            stops[pid].append(atco)
-        rows = con.execute("""SELECT a.noc, r.short_name, t.pattern_id, t.start_time, t.service_id FROM trips t
+        for pid, sid, pu, do in con.execute(
+                "SELECT pattern_id, stop_id, pickup, dropoff FROM pattern_stops ORDER BY pattern_id, idx"):
+            stops[pid].append((stop_rows[sid][0], pu, do))
+        patterns = {pid: (direction, shape) for pid, direction, shape in
+                    con.execute("SELECT id, direction, shape_id FROM patterns")}
+        shapes = dict(con.execute("SELECT id, points FROM shapes"))
+        timings = defaultdict(list)
+        for tmid, a, d in con.execute("SELECT timing_id, arr, dep FROM timing_offsets ORDER BY timing_id, idx"):
+            timings[tmid].append((a, d))
+        rows = con.execute("""SELECT a.noc, r.short_name, r.long_name, t.pattern_id, t.start_time, t.service_id,
+                                     t.timing_id, t.headsign, t.block, t.vj_code FROM trips t
                               JOIN patterns p ON p.id = t.pattern_id JOIN routes r ON r.id = p.route_id
                               JOIN agencies a ON a.id = r.agency_id""").fetchall()
         con.close()
     except sqlite3.Error as e:
         raise ValueError(f"can't read previous database {path}: {e}") from e
     built_for = meta.get("built_for", "")
-    if not built_for or ymd(dt.date.fromisoformat(built_for)) > day:
+    if previous and (not built_for or ymd(dt.date.fromisoformat(built_for)) > day):
         raise ValueError(f"previous database was built for {built_for or 'an unknown date'}, after {day}")
     weekday = to_date(day).weekday()
-    running, total = Counter(), Counter()
-    for noc, short, pid, start, sid in rows:
+    stop_info = {row[0]: row[1:] for row in stop_rows.values()}  # atco -> (naptan_code, ..., in_area)
+    running, total, journeys = Counter(), Counter(), defaultdict(list)
+    for noc, short, long_name, pid, start, sid, tmid, headsign, block, vj in rows:
         if noc not in nocs:
             continue
-        key = (noc, short, tuple(stops[pid]), start)
+        key = (noc, short, tuple(a for a, _, _ in stops[pid]), start)
         total[key] += 1
         t = on_day.get(sid)
         bits, sd, ed = services[sid]
         if t == 1 or (t is None and bits & (1 << weekday) and sd <= day <= ed):
             running[key] += 1
-    if not running:
+            direction, shape = patterns[pid]
+            journeys[key].append({
+                "noc": noc, "short": short, "long": long_name, "direction": direction,
+                "shape": shapes.get(shape), "stops": stops[pid], "timing": timings[tmid],
+                "start": start, "headsign": headsign, "block": block, "vj": vj,
+                "stop_info": {a: stop_info[a] for a, _, _ in stops[pid]}})
+    if previous and not running:
         raise ValueError(f"previous database runs no trips on {day}")
-    return running, total, meta.get("version", "?")
+    return running, total, meta.get("version", "?"), dict(journeys)
+
+
+def missing_journeys(running: Counter, carried_runs: Counter, journeys: dict) -> list[dict]:
+    """Running trips of the previous build that no trip of the new feed stands in for.
+
+    `carried_runs` counts, per TripKey, the new trips given "runs" on the day.
+    BODS drops a timetable version once a newer one has started, so journeys
+    that only ever existed in the older version (First's New Year's Eve
+    journeys, in the 20 Dec version only) are not in a feed published later.
+    """
+    out = []
+    for key, n in running.items():
+        out.extend(journeys[key][:max(0, n - carried_runs[key])])
+    return out
 
 
 def carry_day_status(new_keys: dict[str, TripKey], running: Counter, total: Counter,
@@ -1223,9 +1258,9 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
         log(f"calendar check: {note}")
 
     carried: dict[str, int] = {}  # trip_id -> its New Year's Eve status from the previous build
-    carried_note = None
+    imported: list[dict] = []     # previous build's New Year's Eve trips the feed no longer has
     if carry_prev:
-        running, total, prev_version = carry_prev
+        running, total, prev_version, prev_journeys = carry_prev
 
         def rank(tid: str) -> int:  # prefer the trips whose own timetable is in force on the day
             t = cand_trips[tid]
@@ -1235,16 +1270,12 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
             return 0 if runs_on(cal.get(gid), exc.get(gid, {}), carry_day) else 1
 
         carried = carry_day_status(carry_keys, running, total, rank)
-        kept = sum(1 for v in carried.values() if v == 1)
-        share = kept / sum(running.values())
+        carried_runs = Counter(carry_keys[t] for t, v in carried.items() if v == 1)
+        imported = [j for j in missing_journeys(running, carried_runs, prev_journeys)
+                    if j["noc"] in {noc for _, noc, _ in agencies.values()}]
         log(f"New Year's Eve {carry_day}: {len(carried)} of {len(trips)} trips matched the previous build; "
-            f"{kept} of its {sum(running.values())} running trips found ({share:.1%})")
-        if share < 0.9:
-            log(f"calendar WARNING: New Year's Eve not carried forward: too few of the previous build's "
-                f"{carry_day} trips found in this feed")
-            carried = {}
-        else:
-            carried_note = f"{carry_day}: {kept} running trips ({len(carried)} trips matched) from {prev_version}"
+            f"{sum(carried_runs.values())} of its {sum(running.values())} running trips found in the feed, "
+            f"{len(imported)} copied from it")
 
     def service_key(tid: str) -> tuple[str, Blocks, int]:
         # (gtfs service, blocked periods on this route, New Year's Eve carried (0 = none))
@@ -1292,6 +1323,40 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
         blk = blocks.setdefault(t["block_id"], len(blocks) + 1) if t.get("block_id") else None
         trip_rows.append((len(trip_rows) + 1, pid, tmid, service_ids[service_key(tid)],
                           t.get("trip_headsign") or "", start, blk, t.get("vehicle_journey_code") or None))
+    # Journeys copied from the previous build run on New Year's Eve only, on a service of their own.
+    extra_stops: dict[str, tuple] = {}  # atco -> previous build's stop row (without id)
+    if imported:
+        prev_service = ("", (), 1)
+        service_ids[prev_service] = len(service_ids) + 1
+        agency_of = {noc: aid for aid, noc, _ in agencies.values()}
+        route_of = {}
+        for gid_r, (rid, aid, short, _) in sorted(routes.items(), key=lambda kv: kv[1][0]):
+            route_of.setdefault((aid, short), rid)
+        for j in imported:
+            aid = agency_of[j["noc"]]
+            if (aid, j["short"]) not in route_of:
+                rid = len(routes) + 1
+                routes[f"previous:{j['noc']}:{j['short']}"] = (rid, aid, j["short"], j["long"])
+                route_of[(aid, j["short"])] = rid
+            for atco, _, _ in j["stops"]:
+                if atco not in stop_ids:
+                    stop_ids[atco] = len(stop_ids) + 1
+                    if atco not in gstops:  # gone from the feed too: use the previous build's row
+                        extra_stops[atco] = j["stop_info"][atco]
+            shape = None
+            if j["shape"]:
+                if j["shape"] not in blob_ids:
+                    blob_ids[j["shape"]] = len(blob_ids) + 1
+                    shape_points[blob_ids[j["shape"]]] = [(la / 1e5, lo / 1e5) for la, lo in
+                                                          struct.iter_unpack("<ii", j["shape"])]
+                shape = blob_ids[j["shape"]]
+            pkey = (route_of[(aid, j["short"])], j["direction"], shape,
+                    tuple((stop_ids[a], pu, do) for a, pu, do in j["stops"]))
+            pid = patterns.setdefault(pkey, len(patterns) + 1)
+            tmid = timings.setdefault((pid, tuple(j["timing"])), len(timings) + 1)
+            blk = blocks.setdefault(f"previous:{j['block']}", len(blocks) + 1) if j["block"] is not None else None
+            trip_rows.append((len(trip_rows) + 1, pid, tmid, service_ids[prev_service], j["headsign"],
+                              j["start"], blk, j["vj"]))
 
     # --- write ------------------------------------------------------------
     db = sqlite3.connect(out_path)
@@ -1302,12 +1367,16 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
 
     stop_rows = []
     for atco, sid in stop_ids.items():
+        if atco in extra_stops:
+            continue
         name, lat, lon, code = gstops[atco]
         nap = naptan.get(atco, {})
         stop_rows.append((sid, atco, nap.get("NaptanCode") or code or None,
                           nap.get("CommonName") or name, nap.get("Indicator") or None,
                           nap.get("LocalityName") or None, nap.get("Bearing") or None,
                           lat, lon, 1 if in_bbox(lat, lon, bbox) else 0))
+    for atco, (code, name, indicator, locality, bearing, lat, lon, in_area) in extra_stops.items():
+        stop_rows.append((stop_ids[atco], atco, code, name, indicator, locality, bearing, lat, lon, in_area))
     db.executemany("INSERT INTO stops VALUES (?,?,?,?,?,?,?,?,?,?)", stop_rows)
 
     for (gid, periods, nye), sid in service_ids.items():
@@ -1329,7 +1398,8 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
                    [(sid, b"".join(struct.pack("<ii", round(la * 1e5), round(lo * 1e5)) for la, lo in pts))
                     for sid, pts in shape_points.items()])
 
-    stop_ll = {sid: (gstops[atco][1], gstops[atco][2]) for atco, sid in stop_ids.items()}
+    stop_ll = {sid: (gstops[atco][1], gstops[atco][2]) if atco in gstops else extra_stops[atco][5:7]
+               for atco, sid in stop_ids.items()}
     route_stops = set()
     for (route_id, direction, shape, seq), pid in patterns.items():
         db.execute("INSERT INTO patterns VALUES (?,?,?,?)", (pid, route_id, direction, shape))
@@ -1351,12 +1421,27 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
             "built_for": today.isoformat(), "feed_version": feed_version,
             "nocs": ",".join(nocs), "bbox": ",".join(map(str, bbox)), "schema": SCHEMA_VERSION,
             "calendar_fixes": fixes_note, "calendar_warnings": warnings_note}
-    if carried_note:
-        meta["nye_carried_forward"] = carried_note
     db.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
     db.commit()
     db.execute("VACUUM")
     db.close()
+    if carry_prev:
+        # Reported as carried forward only if every trip the previous build ran that day runs here too.
+        now_running = previous_day_status(out_path, nocs, carry_day, previous=False)[0]
+        lost = carry_prev[0] - now_running
+        added = now_running - carry_prev[0]
+        if lost:
+            log(f"calendar WARNING: New Year's Eve not carried forward: {sum(lost.values())} of the previous "
+                f"build's {sum(carry_prev[0].values())} {carry_day} trips don't run in this build")
+        else:
+            meta["nye_carried_forward"] = (f"{carry_day}: {sum(now_running.values())} trips from "
+                                           f"{carry_prev[2]} ({len(imported)} copied from it)")
+            con = sqlite3.connect(out_path)
+            con.execute("INSERT INTO meta VALUES ('nye_carried_forward', ?)", (meta["nye_carried_forward"],))
+            con.commit()
+            con.close()
+            log(f"New Year's Eve carried forward: {meta['nye_carried_forward']}"
+                + (f"; {sum(added.values())} more trips from this feed's own timetable" if added else ""))
     counts = {"stops": len(stop_rows), "trips": len(trip_rows), "patterns": len(patterns),
               "timings": len(timings), "routes": len(routes), "shapes": len(shape_points)}
     log(f"done: {counts}")

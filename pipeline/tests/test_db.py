@@ -9,13 +9,15 @@ import os
 import sqlite3
 import struct
 import sys
+import zipfile
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_db import (ALL_DAYS, DAY_COLS, FOREVER, SCHEMA, bank_holidays, carry_day_status,  # noqa: E402
+from build_db import (ALL_DAYS, DAY_COLS, DEFAULT_BBOX, FOREVER, SCHEMA, bank_holidays, build,  # noqa: E402
+                      carry_day_status, missing_journeys,
                       check_nye_copies, cut_offs, date_list_caps, easter, fix_bods_calendar,
                       nye_needs_carrying, open_ended, previous_day_status, project_stops,
                       restore_holiday_collisions, service_rows, shape_version_starts, shift, simplify,
@@ -386,7 +388,7 @@ def _previous_db(path, built_for="2026-12-01"):
 
 def test_previous_day_status(tmp_path):
     _previous_db(tmp_path / "prev.sqlite")
-    running, total, version = previous_day_status(str(tmp_path / "prev.sqlite"), ("FSYO", "SYRK"), 20261231)
+    running, total, version, journeys = previous_day_status(str(tmp_path / "prev.sqlite"), ("FSYO", "SYRK"), 20261231)
     k1, k2 = ("FSYO", "52", ("A", "B"), 25200), ("FSYO", "52", ("A", "B"), 30000)
     assert total == {k1: 1, k2: 2} and running == {k2: 2} and version == "202612011616"  # TLCT ignored
 
@@ -406,6 +408,90 @@ def test_carry_day_status_keeps_the_number_of_running_copies():
     new = {"t1": k1, "old": k2, "in_force": k2, "later": k2, "unknown": k3}
     rank = {"t1": 0, "old": 2, "in_force": 0, "later": 1, "unknown": 0}.get
     assert carry_day_status(new, running, total, rank) == {"t1": 2, "in_force": 1, "old": 2, "later": 2}
+
+
+def test_previous_day_status_returns_the_running_journeys_in_full(tmp_path):
+    _previous_db(tmp_path / "prev.sqlite")
+    _, _, _, journeys = previous_day_status(str(tmp_path / "prev.sqlite"), ("FSYO",), 20261231)
+    j = journeys[("FSYO", "52", ("A", "B"), 30000)]
+    assert len(j) == 2 and j[0]["stops"] == [("A", 0, 0), ("B", 0, 0)] and j[0]["short"] == "52"
+    assert ("FSYO", "52", ("A", "B"), 25200) not in journeys  # removed that day
+
+
+def test_missing_journeys_are_the_running_copies_not_found():
+    k1, k2 = ("FSYO", "52", ("A", "B"), 25200), ("FSYO", "52", ("A", "B"), 30000)
+    journeys = {k1: [{"id": 1}], k2: [{"id": 2}, {"id": 3}]}
+    running = Counter({k1: 1, k2: 2})
+    assert missing_journeys(running, Counter({k1: 1, k2: 1}), journeys) == [{"id": 2}]
+    assert missing_journeys(running, Counter({k1: 2, k2: 2}), journeys) == []
+
+
+def _mini_gtfs(path, christmas_eve_version: bool):
+    """A one-route feed with a 27 Dec timetable that has no Thursday journeys. Before Christmas
+    it also has a Christmas Eve/New Year's Eve-only journey; published after Christmas, BODS
+    has dropped it with the version it belonged to."""
+    files = {
+        "agency.txt": "agency_id,agency_name,agency_url,agency_timezone,agency_noc\nOP1,First,x,Europe/London,FSYO\n",
+        "routes.txt": "route_id,agency_id,route_short_name,route_long_name,route_type\nR1,OP1,52,Long,3\n",
+        "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\nA,a,53.38,-1.47\nB,b,53.39,-1.46\nC,c,53.40,-1.45\n",
+        "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                        "V27,1,1,1,0,0,1,1,20261227,20270927\n",
+        "calendar_dates.txt": "service_id,date,exception_type\nV27,20261228,2\n",
+        "trips.txt": "route_id,service_id,trip_id,vehicle_journey_code\nR1,V27,t27,VJ1\n",
+        "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                          "t27,07:00:00,07:00:00,A,1\nt27,07:10:00,07:10:00,B,2\n",
+        "shapes.txt": "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n",
+    }
+    if christmas_eve_version:
+        files["calendar_dates.txt"] += "NYE,20261224,1\nNYE,20261231,1\n"
+        files["trips.txt"] += "R1,NYE,tnye,VJ9\n"
+        files["stop_times.txt"] += "tnye,09:00:00,09:00:00,A,1\ntnye,09:20:00,09:20:00,C,2\n"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, text in files.items():
+            z.writestr(name, text)
+
+
+def _day_trips(path, day):
+    running = previous_day_status(str(path), ("FSYO",), day, previous=False)[0]
+    return sorted((k[2], k[3]) for k, n in running.items() for _ in range(n))
+
+
+def test_new_years_eve_journeys_copied_from_the_previous_build(tmp_path):
+    _mini_gtfs(tmp_path / "dec01.zip", True)
+    build(str(tmp_path / "dec01.zip"), None, str(tmp_path / "dec01.sqlite"), ("FSYO",), DEFAULT_BBOX,
+          dt.date(2026, 12, 1))
+    assert _day_trips(tmp_path / "dec01.sqlite", 20261231) == [(("A", "C"), 32400)]
+    _mini_gtfs(tmp_path / "dec28.zip", False)
+    meta = build(str(tmp_path / "dec28.zip"), None, str(tmp_path / "dec28.sqlite"), ("FSYO",), DEFAULT_BBOX,
+                 dt.date(2026, 12, 28), previous_db=str(tmp_path / "dec01.sqlite"))
+    assert _day_trips(tmp_path / "dec28.sqlite", 20261231) == [(("A", "C"), 32400)]
+    assert _day_trips(tmp_path / "dec28.sqlite", 20270102) == [(("A", "B"), 25200)]  # only on 31 Dec
+    assert meta["nye_carried_forward"].startswith("20261231: 1 trips from") and "1 copied" in meta["nye_carried_forward"]
+    con = sqlite3.connect(tmp_path / "dec28.sqlite")
+    assert dict(con.execute("SELECT key, value FROM meta"))["nye_carried_forward"] == meta["nye_carried_forward"]
+
+
+def test_partial_carry_is_not_reported(tmp_path):
+    # The previous build ran a New Year's Eve trip for an operator this build doesn't have.
+    _mini_gtfs(tmp_path / "dec01.zip", True)
+    build(str(tmp_path / "dec01.zip"), None, str(tmp_path / "dec01.sqlite"), ("FSYO",), DEFAULT_BBOX,
+          dt.date(2026, 12, 1))
+    con = sqlite3.connect(tmp_path / "dec01.sqlite")
+    con.execute("INSERT INTO agencies VALUES (99, 'SYRK', 'Stagecoach')")
+    con.execute("INSERT INTO routes VALUES (99, 99, '88', '')")
+    con.execute("INSERT INTO patterns SELECT 99, 99, direction, shape_id FROM patterns LIMIT 1")
+    con.execute("INSERT INTO pattern_stops SELECT 99, idx, stop_id, dist, pickup, dropoff FROM pattern_stops "
+                "WHERE pattern_id = (SELECT min(pattern_id) FROM pattern_stops)")
+    con.execute("INSERT INTO trips SELECT 99, 99, timing_id, service_id, headsign, start_time, block, vj_code "
+                "FROM trips WHERE start_time = 32400")
+    con.commit()
+    con.close()
+    _mini_gtfs(tmp_path / "dec28.zip", False)
+    meta = build(str(tmp_path / "dec28.zip"), None, str(tmp_path / "dec28.sqlite"), ("FSYO", "SYRK"),
+                 DEFAULT_BBOX, dt.date(2026, 12, 28), previous_db=str(tmp_path / "dec01.sqlite"))
+    assert "nye_carried_forward" not in meta
+    con = sqlite3.connect(tmp_path / "dec28.sqlite")
+    assert "nye_carried_forward" not in dict(con.execute("SELECT key, value FROM meta"))
 
 
 def test_look_ahead_flags_empty_days_and_duplicates():
