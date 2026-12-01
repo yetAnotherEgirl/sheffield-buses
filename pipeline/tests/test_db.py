@@ -9,13 +9,17 @@ import os
 import sqlite3
 import struct
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_db import (ALL_DAYS, DAY_COLS, FOREVER, date_list_caps, fix_bods_calendar,  # noqa: E402
-                      project_stops, service_rows, shift, simplify, version_end_caps)
+from build_db import (ALL_DAYS, DAY_COLS, FOREVER, SCHEMA, bank_holidays, carry_day_status,  # noqa: E402
+                      check_nye_copies, cut_offs, date_list_caps, easter, fix_bods_calendar,
+                      nye_needs_carrying, open_ended, previous_day_status, project_stops,
+                      restore_holiday_collisions, service_rows, shape_version_starts, shift, simplify,
+                      version_end_caps)
 from check_db import look_ahead  # noqa: E402
 
 DB_PATH = os.environ.get("TIMETABLE_DB")
@@ -69,13 +73,26 @@ def _weekdays(start: str, end: str) -> list[int]:
     return out
 
 
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _upto(day: int) -> tuple:
+    """Blocked periods of a service cut off after `day` (0: not cut off)."""
+    return ((shift(day, 1), FOREVER, ALL_DAYS),) if day else ()
+
+
+def _cal(start: str, end: str, days: str = "1111111") -> dict:
+    """A calendar.txt row; `days` is Monday..Sunday as 0/1."""
+    return {"start_date": start, "end_date": end, **{d: b for d, b in zip(DAYS, days)}}
+
+
 def _bugged_feed(n_regular: int = 60):
     """A small feed shaped like BODS Yorkshire 2026-11-27: regular services carry the
     bank holidays plus a bogus removal on 1 Dec (their 'not on New Year's Eve')."""
     cal, exc = {}, {}
     holidays = [20261224, 20261225, 20261226, 20261228, 20270101]
     for i in range(n_regular):
-        cal[f"reg{i}"] = {"start_date": "20261127", "end_date": "20270827"}
+        cal[f"reg{i}"] = _cal("20261127", "20270827")
         exc[f"reg{i}"] = {d: 2 for d in [20261201, *holidays]}
     return cal, exc
 
@@ -106,10 +123,10 @@ def test_date_list_service_gets_its_1_dec_run_back():
 def test_genuine_patterns_are_kept():
     cal, exc = _bugged_feed()
     # removed every Tuesday (a genuine weekly pattern)
-    cal["tues_off"] = {"start_date": "20261127", "end_date": "20270827"}
+    cal["tues_off"] = _cal("20261127", "20270827")
     exc["tues_off"] = {20261201: 2, 20261208: 2, 20261215: 2}
     # school-holiday-only service: removed on every school day
-    cal["hols"] = {"start_date": "20261127", "end_date": "20270827"}
+    cal["hols"] = _cal("20261127", "20270827")
     exc["hols"] = {d: 2 for d in _weekdays("2026-11-27", "2026-12-18")}
     # coach that runs on a few listed consecutive dates
     exc["coach"] = {20261130: 1, 20261201: 1, 20261202: 1}
@@ -131,11 +148,264 @@ def test_new_years_eve_copies_christmas_eve_without_overwriting():
 def test_no_change_when_the_feed_looks_normal():
     cal, exc = _bugged_feed(n_regular=5)  # too few one-off 1 Dec exceptions to be the bug
     for i in range(40):
-        cal[f"ok{i}"] = {"start_date": "20261127", "end_date": "20270827"}
+        cal[f"ok{i}"] = _cal("20261127", "20270827")
         exc[f"ok{i}"] = {20261224: 2, 20261231: 2}  # New Year's Eve converted correctly
     before = {k: dict(v) for k, v in exc.items()}
     changes, _ = fix_bods_calendar(cal, exc)
     assert changes == [] and exc == before
+
+
+def test_1_dec_left_alone_when_new_years_eve_converts_correctly():
+    # A spike of one-off exceptions on 1 Dec, but 31 Dec repeats Christmas Eve: BODS has
+    # fixed its New Year's Eve conversion, so 1 Dec is something else and must be kept.
+    cal, exc = {}, {}
+    for i in range(60):
+        cal[f"s{i}"] = _cal("20261127", "20270827")
+        exc[f"s{i}"] = {20261201: 2, 20261224: 2, 20261231: 2}
+    changes, notes = fix_bods_calendar(cal, exc)
+    assert changes == [] and all(e[20261201] == 2 for e in exc.values())
+    assert any("New Year's Eve present" in n for n in notes)
+
+
+# --- holiday dates -----------------------------------------------------------
+
+def _d(s: str) -> dt.date:
+    return dt.date.fromisoformat(s)
+
+
+def test_easter_dates():
+    known = {2022: "2022-04-17", 2024: "2024-03-31", 2025: "2025-04-20", 2026: "2026-04-05",
+             2027: "2027-03-28", 2028: "2028-04-16", 2029: "2029-04-01", 2038: "2038-04-25"}
+    assert {y: easter(y) for y in known} == {y: _d(s) for y, s in known.items()}
+
+
+@pytest.mark.parametrize("year, expected", [
+    # gov.uk England and Wales dates; *Holiday codes are None when the holiday isn't moved
+    (2026, dict(NewYearsDay="2026-01-01", NewYearsDayHoliday=None, GoodFriday="2026-04-03",
+                EasterMonday="2026-04-06", MayDay="2026-05-04", SpringBank="2026-05-25",
+                LateSummerBankHolidayNotScotland="2026-08-31", ChristmasDay="2026-12-25",
+                ChristmasDayHoliday=None, BoxingDay="2026-12-26", BoxingDayHoliday="2026-12-28")),
+    (2027, dict(NewYearsDay="2027-01-01", NewYearsDayHoliday=None, GoodFriday="2027-03-26",
+                EasterMonday="2027-03-29", MayDay="2027-05-03", SpringBank="2027-05-31",
+                LateSummerBankHolidayNotScotland="2027-08-30", ChristmasDayHoliday="2027-12-27",
+                BoxingDayHoliday="2027-12-28")),
+    (2022, dict(NewYearsDayHoliday="2022-01-03", BoxingDay="2022-12-26", BoxingDayHoliday=None,
+                ChristmasDayHoliday="2022-12-27")),
+    (2023, dict(NewYearsDayHoliday="2023-01-02", MayDay="2023-05-01", SpringBank="2023-05-29")),
+    (2028, dict(NewYearsDayHoliday="2028-01-03", ChristmasDayHoliday=None, BoxingDayHoliday=None,
+                LateSummerBankHolidayNotScotland="2028-08-28")),
+])
+def test_bank_holidays(year, expected):
+    got = bank_holidays(year)
+    assert {k: got[k] for k in expected} == {k: v and _d(v) for k, v in expected.items()}
+
+
+# --- displacement codes written on the holiday itself ------------------------
+
+def test_new_years_day_timetable_restored_when_1_jan_is_a_weekday():
+    # First's 27 Dec 2026 Christmas version: Friday journeys exist only for Fri 1 Jan, marked
+    # "runs on New Year's Day, not on the New Year's Day holiday"; BODS removed them on 1 Jan.
+    cal = {"nyd": _cal("20261227", "20270927", "0000100"),
+           "school": _cal("20261220", "20270102", "1111100")}
+    exc = {"nyd": {20261228: 2, 20270101: 2, 20270326: 2, 20270329: 2},
+           # removed on every weekday of its version (school buses over Christmas): genuine
+           "school": {d: 2 for d in _weekdays("2026-12-20", "2027-01-02")}}
+    keys = [("nyd", _upto(20270102)), ("school", _upto(0))]
+    assert restore_holiday_collisions(keys, cal, exc) == {("nyd", _upto(20270102)): 20270101}
+    # Left uncut on a route where BODS filed the line's other versions under another route id:
+    # the open-ended calendar ends where the same service is cut elsewhere.
+    keys = [("nyd", _upto(20270102)), ("nyd", _upto(0))]
+    assert restore_holiday_collisions(keys, cal, exc) == {("nyd", _upto(20270102)): 20270101,
+                                                          ("nyd", _upto(0)): 20270101}
+    # Uncut and never cut anywhere: a Friday service for months, so 1 Jan is a genuine removal.
+    assert restore_holiday_collisions([("nyd", _upto(0))], cal, exc) == {}
+
+
+def test_operator_end_date_is_not_stretched_to_another_routes_cut_off():
+    cal = {"fri": _cal("20261227", "20270331", "0000100")}  # the operator's own end date
+    exc = {"fri": {20270101: 2}}
+    keys = [("fri", _upto(20270102)), ("fri", _upto(0))]
+    assert restore_holiday_collisions(keys, cal, exc) == {("fri", _upto(20270102)): 20270101}
+
+
+def test_regular_service_removed_on_new_years_day_is_left_alone():
+    cal = {"fri": _cal("20261127", "20270827", "0000100"),
+           "short": _cal("20261231", "20270108", "0000100"),   # two Fridays: 1 Jan isn't its only day
+           "extra": _cal("20261227", "20270102", "0000100")}   # runs on another listed day too
+    exc = {"fri": {20270101: 2}, "short": {20270101: 2}, "extra": {20270101: 2, 20261229: 1}}
+    assert restore_holiday_collisions([("fri", _upto(0)), ("short", _upto(0)), ("extra", _upto(0))], cal, exc) == {}
+
+
+def test_no_collision_when_the_holiday_is_moved():
+    # 1 Jan 2028 is a Saturday: the New Year's Day holiday is Mon 3 Jan, so a removal on
+    # either day is what the operator said, not a collision.
+    cal = {"sat": _cal("20271226", "20280926", "0000010"), "mon": _cal("20280102", "20281002", "1000000")}
+    exc = {"sat": {20280101: 2}, "mon": {20280103: 2}}
+    keys = [("sat", _upto(20280101)), ("mon", _upto(20280108))]
+    assert restore_holiday_collisions(keys, cal, exc) == {}
+
+
+def test_boxing_day_collision_in_a_year_it_falls_on_a_weekday():
+    # Tue 26 Dec 2028: no Boxing Day holiday, so BODS would write it on 26 Dec itself.
+    cal = {"bd": _cal("20281224", "20290924", "0100000")}
+    exc = {"bd": {20281226: 2}}
+    assert restore_holiday_collisions([("bd", _upto(20281230))], cal, exc) == {("bd", _upto(20281230)): 20281226}
+
+
+# --- bank holidays missing from the feed --------------------------------------
+
+def _truncated_feed(year: int, drop_late_summer: bool = True):
+    """Services from 27 Nov of `year`-1, with exceptions only up to 9 months after the
+    feed start (as BODS writes them) but calendars that run further."""
+    h = bank_holidays(year)
+    monday_hols = [int(h[k].strftime("%Y%m%d")) for k in ("EasterMonday", "MayDay", "SpringBank")]
+    late = int(h["LateSummerBankHolidayNotScotland"].strftime("%Y%m%d"))
+    good_friday = int(h["GoodFriday"].strftime("%Y%m%d"))
+    start, horizon, end = f"{year - 1}1127", int(f"{year}0827"), f"{year}1004"
+    cal, exc = {}, {}
+    for i in range(40):  # regular Monday-Friday: off on every holiday
+        cal[f"reg{i}"] = _cal(start, end, "1111100")
+        exc[f"reg{i}"] = {d: 2 for d in [*monday_hols, good_friday]}
+        exc[f"reg{i}"][horizon] = 2  # something on the last day BODS covers
+    cal["sunday"] = _cal(start, end, "0000001")       # Sunday service on holiday Mondays
+    exc["sunday"] = {d: 1 for d in monday_hols}
+    exc["hol_list"] = {d: 1 for d in [good_friday, *monday_hols]}  # date list of holidays
+    cal["mixed"] = _cal(start, end, "1111100")
+    exc["mixed"] = {monday_hols[0]: 2}                # off on one Monday holiday only
+    cal["summer"] = _cal(f"{year}0601", end, "1111100")   # starts after the other holidays
+    cal["ended"] = _cal(start, f"{year}0827", "1111100")
+    exc["ended"] = {d: 2 for d in monday_hols}
+    cal["gf_on"] = _cal(start, end, "1111100")       # runs Good Friday, not the Mondays
+    exc["gf_on"] = {d: 2 for d in monday_hols}
+    if not drop_late_summer:
+        for sid in [*(f"reg{i}" for i in range(40)), "ended", "gf_on"]:
+            if int(cal[sid]["end_date"]) >= late:
+                exc[sid][late] = 2
+        exc["sunday"][late] = exc["hol_list"][late] = 1
+    return cal, exc, late
+
+
+@pytest.mark.parametrize("year", [2027, 2028, 2033])  # Late Summer after 27 Aug
+def test_late_summer_holiday_inferred_past_the_exception_horizon(year):
+    cal, exc, late = _truncated_feed(year)
+    changes, notes = fix_bods_calendar(cal, exc)
+    assert exc["reg0"][late] == 2 and exc["gf_on"][late] == 2
+    assert exc["sunday"][late] == 1 and exc["hol_list"][late] == 1
+    assert late not in exc["mixed"] and late not in exc.get("summer", {}) and late not in exc["ended"]
+    assert {c[4] for c in changes} == {"holiday-inferred"}
+    assert any("after the feed's last exception date" in n for n in notes)
+
+
+def test_late_summer_left_alone_when_the_feed_has_it():
+    cal, exc, late = _truncated_feed(2027, drop_late_summer=False)
+    before = {k: dict(v) for k, v in exc.items()}
+    changes, _ = fix_bods_calendar(cal, exc)
+    assert changes == [] and exc == before
+
+
+def test_holiday_with_far_too_few_exceptions_is_inferred():
+    # Spring bank holiday dropped (a code BODS failed to convert), inside the horizon.
+    cal, exc, late = _truncated_feed(2027, drop_late_summer=False)
+    for e in exc.values():
+        e.pop(20270531, None)
+    fix_bods_calendar(cal, exc)
+    assert exc["reg0"][20270531] == 2 and exc["sunday"][20270531] == 1
+    assert exc["mixed"].get(20270531) is None
+
+
+# --- New Year's Eve copied across a timetable change --------------------------
+
+def _nye_route(same_journeys: bool):
+    """First's pattern: a 20 Dec Christmas version, replaced by a 27 Dec one; New Year's Eve
+    journeys (a date list) copied from Christmas Eve in the older version."""
+    cal = {"v20": _cal("20261220", "20270920"), "v27": _cal("20261227", "20270927", "1110111")}  # no Thursday
+    exc = {"v20": {20261224: 2, 20261225: 2, 20261226: 2, 20261231: 2},
+           "v27": {20261228: 2, 20270101: 2},
+           "nye": {20261224: 1, 20261231: 1}}
+    caps = {("r", "v20"): _upto(20261226), ("r", "nye"): _upto(20261226), ("r", "v27"): _upto(20270102)}
+    j = {("r", "v20"): {(("a", "b"), 25200)}, ("r", "nye"): {(("a", "b"), 30000)},
+         ("r", "v27"): {(("a", "b"), 25200 if same_journeys else 26100)}}
+    return {"r": {"v20", "v27", "nye"}}, cal, exc, caps, j
+
+
+def test_new_years_eve_copy_confirmed_when_versions_match():
+    rs, cal, exc, caps, j = _nye_route(True)
+    notes, warnings = check_nye_copies(rs, cal, exc, caps, j, {("nye", 20261231)}, {"r": "52"})
+    assert warnings == [] and "on 1 routes" in notes[0]
+
+
+def test_new_years_eve_copy_flagged_when_versions_differ():
+    rs, cal, exc, caps, j = _nye_route(False)
+    _, warnings = check_nye_copies(rs, cal, exc, caps, j, {("nye", 20261231)}, {"r": "52"})
+    assert len(warnings) == 1 and warnings[0].startswith("route 52: New Year's Eve 20261231 copied")
+    assert "Sun, Tue, Wed" in warnings[0]  # 20/27, 22/29, 23/30 Dec; the rest are holidays
+
+
+def test_new_version_without_new_years_eve_information_is_flagged():
+    rs, cal, exc, caps, j = _nye_route(True)
+    cal["thu"] = _cal("20261228", "20270928", "0001000")   # starts after Christmas Eve
+    rs["r"].add("thu")
+    j[("r", "thu")] = {(("a", "b"), 40000)}
+    _, warnings = check_nye_copies(rs, cal, exc, caps, j, {("nye", 20261231)}, {"r": "52"})
+    assert warnings == ["route 52: service thu starts 20261228 and runs on 20261231 with no New Year's Eve information"]
+
+
+
+# --- New Year's Eve carried forward from the previous build -------------------
+
+def test_carrying_needed_only_once_christmas_eve_has_left_the_feed():
+    full = {f"s{i}": {20261224: 2} for i in range(60)}
+    assert not nye_needs_carrying(full, 2026, 20261127, 20261130)            # copy from Christmas Eve
+    assert nye_needs_carrying({}, 2026, 20261227, 20261226)                  # feed published 27 Dec
+    assert nye_needs_carrying({}, 2026, 20261127, 20261227)                  # old feed, built 28 Dec
+    assert not nye_needs_carrying({}, 2027, 20270210, 20270209)              # Christmas still far off
+    assert not nye_needs_carrying({}, 2027, 20270102, 20270101)              # 31 Dec is behind us
+    assert nye_needs_carrying({}, 2026, 20270101, 20261231)                  # built 1 Jan: yesterday's trips
+
+
+def _previous_db(path, built_for="2026-12-01"):
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA)
+    db.executescript(f"""
+        INSERT INTO meta VALUES ('built_for', '{built_for}'), ('version', '202612011616');
+        INSERT INTO agencies VALUES (1, 'FSYO', 'First'), (2, 'TLCT', 'Other');
+        INSERT INTO routes VALUES (1, 1, '52', ''), (2, 2, '99', '');
+        INSERT INTO stops VALUES (1, 'A', NULL, 'a', NULL, NULL, NULL, 0, 0, 1),
+                                 (2, 'B', NULL, 'b', NULL, NULL, NULL, 0, 0, 1);
+        INSERT INTO patterns VALUES (1, 1, 0, NULL), (2, 2, 0, NULL);
+        INSERT INTO pattern_stops VALUES (1, 0, 1, 0, 0, 0), (1, 1, 2, 0, 0, 0), (2, 0, 1, 0, 0, 0), (2, 1, 2, 0, 0, 0);
+        -- 1: Mon-Fri, off on 31 Dec; 2: New Year's Eve date list; 3: Thursdays, running
+        INSERT INTO services VALUES (1, 31, 20261127, 20270827), (2, 0, 0, 0), (3, 8, 20261127, 20270827);
+        INSERT INTO service_exceptions VALUES (1, 20261231, 2), (2, 20261224, 1), (2, 20261231, 1);
+        INSERT INTO trips VALUES (1, 1, 1, 1, '', 25200, NULL, NULL), (2, 1, 1, 2, '', 30000, NULL, NULL),
+                                 (3, 1, 1, 3, '', 30000, NULL, NULL), (4, 2, 1, 3, '', 25200, NULL, NULL);
+    """)
+    db.commit()
+    db.close()
+
+
+def test_previous_day_status(tmp_path):
+    _previous_db(tmp_path / "prev.sqlite")
+    running, total, version = previous_day_status(str(tmp_path / "prev.sqlite"), ("FSYO", "SYRK"), 20261231)
+    k1, k2 = ("FSYO", "52", ("A", "B"), 25200), ("FSYO", "52", ("A", "B"), 30000)
+    assert total == {k1: 1, k2: 2} and running == {k2: 2} and version == "202612011616"  # TLCT ignored
+
+
+def test_previous_db_that_cannot_be_used(tmp_path):
+    _previous_db(tmp_path / "late.sqlite", built_for="2027-01-02")
+    with pytest.raises(ValueError, match="built for"):
+        previous_day_status(str(tmp_path / "late.sqlite"), ("FSYO",), 20261231)
+    with pytest.raises(ValueError):
+        previous_day_status(str(tmp_path / "missing.sqlite"), ("FSYO",), 20261231)
+
+
+def test_carry_day_status_keeps_the_number_of_running_copies():
+    k1, k2, k3 = ("FSYO", "52", ("A", "B"), 25200), ("FSYO", "52", ("A", "B"), 30000), ("FSYO", "7", ("C",), 1)
+    running, total = Counter({k2: 1}), Counter({k1: 1, k2: 1})
+    # k2 is in three timetable versions in the new feed; the one in force on the day runs
+    new = {"t1": k1, "old": k2, "in_force": k2, "later": k2, "unknown": k3}
+    rank = {"t1": 0, "old": 2, "in_force": 0, "later": 1, "unknown": 0}.get
+    assert carry_day_status(new, running, total, rank) == {"t1": 2, "in_force": 1, "old": 2, "later": 2}
 
 
 def test_look_ahead_flags_empty_days_and_duplicates():
@@ -164,10 +434,6 @@ def test_look_ahead_flags_empty_days_and_duplicates():
     assert any("duplicated" in p for p in rows[dt.date(2026, 12, 15)]["problems"])
     assert rows[dt.date(2026, 12, 2)]["problems"] == []
     assert rows[dt.date(2026, 12, 10)]["problems"] == ["FSYO: no trips on route 7"]
-
-
-def _cal(start: str, end: str, days: str = "1111111") -> dict:
-    return {"start_date": start, "end_date": end, **dict(zip(DAY_COLS, days))}
 
 
 def _runs(cal: dict, exc: dict, blocks: dict, route: str, sid: str, day: int, since: int = 20261130) -> bool:
@@ -331,6 +597,118 @@ def test_short_school_list_only_replaces_its_own_days():
     assert not _runs({}, exc, caps, "r", "term", 20270201)
     assert _runs({}, exc, caps, "r", "term", 20270203)  # not an exam-week weekday: term list stands
     assert _runs({}, exc, caps, "r", "term", 20270208) and _runs({}, exc, caps, "r", "term", 20270326)
+
+
+# --- the same timetable from feeds published on different dates ---------------
+
+def _school_feed():
+    """First's Sheffield school buses: a lists-only route whose autumn (22 Nov version) and
+    spring (3 Jan version) date lists both list the spring term; the versions' calendars on
+    another route share the lists' shapes."""
+    term = [d for d in _weekdays("2026-11-30", "2027-03-26") if not 20261219 <= d <= 20270103]
+    hols = {20261224: 2, 20261225: 2, 20261228: 2, 20261231: 2, 20270101: 2, 20270326: 2}
+    cal = {"base": _cal("20261127", "20270827", "1111100"), "jan": _cal("20270103", "20271003", "1111100")}
+    exc = {"old": {**{d: 1 for d in term}, **hols},
+           "new": {**{d: 1 for d in term if d >= 20270104}, 20270326: 2}}
+    rs = {"X": {"base", "jan"}, "765": {"old", "new"}}
+    journeys = {("X", "base"): {(("a", "b"), 25200)}, ("X", "jan"): {(("a", "b"), 25200)},
+                ("765", "old"): {(("s", "t"), 28800)}, ("765", "new"): {(("s", "t"), 28800)}}
+    shapes = {"base": {"sh_nov"}, "old": {"sh_nov"}, "jan": {"sh_jan"}, "new": {"sh_jan"}}
+    versions = {"base": 20261127, "old": 20261127, "jan": 20270103, "new": 20270103}
+    return dict(rs=rs, cal=cal, exc=exc, journeys=journeys, shapes=shapes, versions=versions)
+
+
+def _doncaster_feed():
+    """First Doncaster: Sunday versions from 22 Nov, 21 Dec, 28 Dec and 4 Jan, plus the 21 Dec
+    version's Christmas weekdays as a date list (sharing its shapes)."""
+    cal = {"nov": _cal("20261127", "20270827", "0000001"), "dec21": _cal("20261221", "20270921", "0000001"),
+           "dec28": _cal("20261228", "20270928", "0000001"), "jan": _cal("20270104", "20271004", "0000001")}
+    exc = {"xmas_days": {20261222: 1, 20261223: 1, 20261229: 1, 20261230: 1, 20261225: 2},
+           "dec28_days": {20261229: 1, 20261230: 1}}
+    rs = {"X3": set(cal) | {"xmas_days", "dec28_days"}}
+    journeys = {("X3", s): {(("d", "e"), 30000 + 60 * i)} for i, s in enumerate(sorted(rs["X3"]))}
+    journeys[("X3", "dec28_days")] = journeys[("X3", "xmas_days")]  # same journeys, newer version
+    shapes = {"nov": {"n"}, "dec21": {"d21"}, "xmas_days": {"d21"}, "dec28": {"d28"}, "dec28_days": {"d28"},
+              "jan": {"j"}}
+    versions = {"nov": 20261127, "dec21": 20261221, "xmas_days": 20261221, "dec28": 20261228,
+                "dec28_days": 20261228, "jan": 20270104}
+    return dict(rs=rs, cal=cal, exc=exc, journeys=journeys, shapes=shapes, versions=versions)
+
+
+def _published(feed: dict, day: int, realistic: bool) -> dict:
+    """`feed` as BODS would publish it on `day`: exceptions before it are gone; realistically
+    also versions superseded by one that has started are gone, and starts move up to `day`
+    (keeping their end dates)."""
+    cal = {s: dict(c) for s, c in feed["cal"].items()}
+    exc = {s: {d: t for d, t in e.items() if d >= day} for s, e in feed["exc"].items()}
+    rs = {r: set(sids) for r, sids in feed["rs"].items()}
+    if realistic:
+        for r, sids in rs.items():
+            started = [feed["versions"][s] for s in sids if feed["versions"][s] <= day]
+            rs[r] = {s for s in sids if feed["versions"][s] >= max(started, default=0)}
+        for c in cal.values():
+            c["start_date"] = str(max(int(c["start_date"]), day))
+    live = set().union(*rs.values())
+    cal = {s: c for s, c in cal.items() if s in live}
+    return dict(feed, rs=rs, cal=cal, exc=exc)
+
+
+def _running(feed: dict, days: list[int]) -> dict[int, Counter]:
+    """Journeys running on each day, per route, after the cut-offs (the app's rule)."""
+    cal, exc, rs = feed["cal"], feed["exc"], feed["rs"]
+    counts = {k: len(v) for k, v in feed["journeys"].items()}
+    feed_start = min([*(int(c["start_date"]) for c in cal.values()), *(d for e in exc.values() for d in e)])
+    blocked = cut_offs(rs, cal, exc, counts, feed["journeys"],
+                       {s: h for s, h in feed["shapes"].items() if any(s in v for v in rs.values())},
+                       feed_start, {r: "FSYO" for r in rs})
+    out = {}
+    for day in days:
+        n = Counter()
+        for r, sids in rs.items():
+            for s in sids:
+                if _runs(cal, exc, blocked, r, s, day, since=min(days)):
+                    n.update((r, j) for j in feed["journeys"][(r, s)])
+        out[day] = n
+    return out
+
+
+@pytest.mark.parametrize("make", [_school_feed, _doncaster_feed])
+def test_cut_offs_do_not_depend_on_the_feed_date(make):
+    feed = make()
+    later = [d for d in (shift(20261228, k) for k in range(60))]
+    reference = _running(feed, later)
+    for day, realistic in [(20261227, False), (20261227, True), (20270104, False), (20270104, True)]:
+        days = [d for d in later if d >= day]
+        got = _running(_published(feed, day, realistic), days)
+        assert got == {d: reference[d] for d in days}, (day, realistic)
+    assert all(c[k] <= 1 for c in reference.values() for k in c)  # never two copies of a journey
+
+
+def test_school_lists_ordered_without_shapes():
+    # No shared shapes: the old list's holiday removals still show it started before the new one.
+    feed = _school_feed()
+    feed["shapes"] = {}
+    days = _weekdays("2027-01-04", "2027-01-29")
+    for day in (20261127, 20261227):
+        got = _running(_published(feed, day, False), days)
+        assert all(c[("765", (("s", "t"), 28800))] == 1 for c in got.values())
+
+
+def test_version_moved_to_the_feed_start_is_still_open_ended():
+    # Should BODS keep the original end (start + 9 months) when it moves a started version's
+    # start up to the feed's first day, the version still counts as open-ended.
+    moved = _cal("20261227", "20270921")              # started 21 Dec, published on 27 Dec
+    assert open_ended(moved, feed_start=20261227)
+    assert not open_ended(moved)                     # without knowing the feed start
+    assert not open_ended(_cal("20261227", "20270723"), feed_start=20261227)  # operator's own end
+
+
+def test_shape_version_starts():
+    cal = {"a": _cal("20261127", "20270827"), "b": _cal("20270103", "20271003")}
+    shapes = {"a": {"1"}, "b": {"2"}, "la": {"1"}, "lb": {"3"}, "lb2": {"3", "2"}, "mixed": {"1", "2"}}
+    hints = shape_version_starts(shapes, cal)
+    assert hints["la"] == 20261127 and hints["lb"] == 20270103 and hints["lb2"] == 20270103
+    assert "mixed" not in hints  # shapes of two versions: no answer
 
 
 # --- built database --------------------------------------------------------
