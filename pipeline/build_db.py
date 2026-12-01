@@ -317,15 +317,56 @@ def fix_bods_calendar(cal: dict, exc: dict[str, dict[int, int]]) -> tuple[list[t
 #
 # Operators (First, notably) publish each new timetable version with no end
 # date: a term timetable, then Christmas versions from 20 and 27 Dec, then a new
-# term timetable from 3 Jan. In TransXChange a newer version replaces the older
-# one from its start date, but BODS gives every open-ended version its own
-# calendar running 9 months from its start, so all of them run at once
-# (in the 2026-11-27 feed, four First timetables on the same route on 5 Jan).
-# BODS's 9-month end date is the signature of "no end date given", so only
-# those calendars are cut short, at the day before the route's next version.
+# term timetable from 3 Jan. In TransXChange a newer version of a service
+# replaces the older one from its start date (and, if the newer one has an end
+# date, the older one resumes after it). BODS instead gives every open-ended
+# version its own calendar running 9 months from its start, so all of them run
+# at once (in the 2026-11-27 feed, four First timetables on the same route on
+# 5 Jan). BODS's 9-month end date is the signature of "no end date given", so
+# only those calendars are cut short.
+#
+# GTFS loses the TransXChange service (file) a journey came from: BODS makes one
+# route per line, and identical calendars share one service id across routes and
+# operators. So versions are reconstructed per route from calendar start dates,
+# with two corrections:
+#   * a later start on the same route can belong to a separate, concurrent
+#     service (extra school journeys added from some date). Only a version that
+#     looks like a replacement cuts the older one (`concurrent()`);
+#   * a line can be dropped from its service's next version (First's 20A and its
+#     Christmas-only lines 1, 46 and 57 in Dec 2026). Its last version then has
+#     no later start on its own route and would run for 9 months; it ends where
+#     the operator's other routes from the same version are replaced
+#     (`batch_successors()`).
+#
+# Cut-offs are expressed as blocked periods per (route, service): tuples of
+# (first day, last day, weekday mask), FOREVER as the last day of a permanent
+# cut-off. `build()` turns them into end dates and removal exceptions.
+
+FOREVER = 99991231
+ALL_DAYS = 0b1111111  # bit0 = Monday ... bit6 = Sunday, as in the services table
+DAY_COLS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+# A replacement is judged on its first four weeks (or until the route's next version).
+COMPARE_DAYS = 28
+# Two versions are concurrent services when they share at most this share of journeys...
+CONCURRENT_SHARED = 0.1
+# ...and, on days both run, the smaller one runs at most this share of the larger one's trips.
+CONCURRENT_VOLUME = 0.25
+# A line missing from its operator's next version is only ended if that next version comes
+# within this many days (a holiday timetable); otherwise it is left running.
+BATCH_MAX_DAYS = 56
+# ...and if at least this share of the routes in the same version moved to the same next version.
+BATCH_AGREEMENT = 0.75
+BATCH_MIN_ROUTES = 3
+
+Blocks = tuple  # tuple[tuple[int, int, int], ...]: (first, last, weekday mask)
+
+
+def to_date(day: int) -> dt.date:
+    return dt.date(day // 10000, day // 100 % 100, day % 100)
+
 
 def months_later(day: int, months: int) -> dt.date:
-    d = dt.date(day // 10000, day // 100 % 100, day % 100)
+    d = to_date(day)
     y, m = divmod(d.month - 1 + months, 12)
     y, m = d.year + y, m + 1
     last = (dt.date(y + m // 12, m % 12 + 1, 1) - dt.timedelta(days=1)).day
@@ -334,64 +375,224 @@ def months_later(day: int, months: int) -> dt.date:
 
 def open_ended(c: dict) -> bool:
     """A calendar whose end BODS filled in as start + 9 months (allowing a few days' slack)."""
-    end = int(c["end_date"])
-    target = months_later(int(c["start_date"]), 9)
-    return abs((dt.date(end // 10000, end // 100 % 100, end % 100) - target).days) <= 3
+    return abs((to_date(int(c["end_date"])) - months_later(int(c["start_date"]), 9)).days) <= 3
 
 
-def version_end_caps(route_services: dict[str, set[str]], cal: dict,
-                     exc: dict[str, dict[int, int]]) -> dict[tuple[str, str], int]:
-    """(route_id, service_id) -> last day that service should run on that route.
+def runs_on(c: dict | None, e: dict[int, int], day: int) -> bool:
+    """GTFS rule: an exception wins, otherwise the calendar's weekday and date range."""
+    t = e.get(day)
+    if t is not None:
+        return t == 1
+    return bool(c) and c[DAY_COLS[to_date(day).weekday()]] == "1" \
+        and int(c["start_date"]) <= day <= int(c["end_date"])
 
-    `route_services` maps each route to the services its trips use. A route's
-    versions are the start dates of its calendars; a version is superseded by
-    the route's next version only if BODS gave it the open-ended 9-month end.
+
+def is_blocked(blocks: Blocks, day: int) -> bool:
+    return any(lo <= day <= hi and mask >> to_date(day).weekday() & 1 for lo, hi, mask in blocks)
+
+
+def merge_blocks(*parts: Blocks) -> Blocks:
+    return tuple(sorted({b for p in parts for b in p}))
+
+
+def route_versions(sids: set[str], cal: dict, exc: dict[str, dict[int, int]]) -> dict[int, dict]:
+    """A route's versions by start date: {start: {"sids", "open", "end"}}.
+
     A date-list service (no calendar row) belongs to the latest version that
-    started on or before its first listed date, and is cut off with it.
+    started on or before its first listed date (none if it starts earlier).
+    "open" means BODS gave the version its 9-month no-end-date signature; "end"
+    is the last day of an operator-bounded version.
     """
-    caps = {}
-    for route, sids in route_services.items():
-        starts = sorted({int(cal[s]["start_date"]) for s in sids if s in cal})
-        unbounded = {int(cal[s]["start_date"]) for s in sids if s in cal and open_ended(cal[s])}
-        for s in sids:
-            if s in cal:
-                start = int(cal[s]["start_date"])
-                if start not in unbounded or not open_ended(cal[s]):
-                    continue
+    versions: dict[int, dict] = {}
+    for s in sids:
+        if s in cal:
+            v = versions.setdefault(int(cal[s]["start_date"]), {"sids": set(), "open": False, "end": 0})
+            v["sids"].add(s)
+            if open_ended(cal[s]):
+                v["open"] = True
             else:
-                listed = [d for d, t in exc.get(s, {}).items() if t == 1]
-                own = [v for v in starts if listed and v <= min(listed)]
-                if not own or own[-1] not in unbounded:
+                v["end"] = max(v["end"], int(cal[s]["end_date"]))
+    starts = sorted(versions)
+    for s in sids:
+        if s not in cal:
+            listed = [d for d, t in exc.get(s, {}).items() if t == 1]
+            own = [v for v in starts if listed and v <= min(listed)]
+            if own:
+                versions[own[-1]]["sids"].add(s)
+    return versions
+
+
+def concurrent(route: str, old: set[str], new: set[str], first: int, last: int, cal: dict,
+               exc: dict[str, dict[int, int]], counts: dict | None, journeys: dict | None) -> bool:
+    """True if two versions on a route look like separate services running side by side.
+
+    A replacement repeats some of the older version's journeys or runs a
+    comparable number of trips; a concurrent add-on (extra school journeys,
+    say) has journeys of its own and runs far fewer trips than the main
+    timetable on the days both run. Without positive evidence of an add-on
+    the newer version counts as a replacement: a duplicated timetable is
+    caught by the look-ahead check, a missing one often is not.
+    """
+    if counts is None or journeys is None:
+        return False
+    jo = set().union(*(journeys.get((route, s), set()) for s in old))
+    jn = set().union(*(journeys.get((route, s), set()) for s in new))
+    if not jo or not jn or len(jo & jn) > CONCURRENT_SHARED * min(len(jo), len(jn)):
+        return False
+    n_old = n_new = shared = 0
+    day = first
+    while day <= last:
+        a = sum(counts.get((route, s), 0) for s in old if runs_on(cal.get(s), exc.get(s, {}), day))
+        b = sum(counts.get((route, s), 0) for s in new if runs_on(cal.get(s), exc.get(s, {}), day))
+        if a and b:
+            shared += 1
+            n_old += a
+            n_new += b
+        day = shift(day, 1)
+    return shared >= 2 and min(n_old, n_new) <= CONCURRENT_VOLUME * max(n_old, n_new)
+
+
+def batch_successors(cut_at: dict[tuple[str, int], tuple[int | None, bool]],
+                     route_operator: dict[str, str]) -> dict[tuple[str, int], int]:
+    """Next version of each operator-wide version change, where the operator's routes agree on it.
+
+    `cut_at[(route, start)]` = (start of the version that replaced the route's
+    open-ended version `start`, or None; whether the route had an earlier
+    version). Returns {(operator, start): next start} for versions that were a
+    change (most routes had an earlier version, so not the operator's base
+    timetable), are shared by enough routes, most of which were replaced on the
+    same day, within BATCH_MAX_DAYS: a holiday timetable.
+    """
+    peers: dict[tuple[str, int], list] = defaultdict(list)
+    for (route, start), info in cut_at.items():
+        peers[(route_operator.get(route), start)].append(info)
+    out = {}
+    for (op, start), infos in peers.items():
+        known = [n for n, _ in infos if n is not None]
+        if op is None or len(infos) < BATCH_MIN_ROUTES or not known:
+            continue
+        if sum(1 for _, earlier in infos if earlier) < BATCH_AGREEMENT * len(infos):
+            continue
+        top = max(set(known), key=known.count)
+        if known.count(top) >= BATCH_AGREEMENT * len(infos) \
+                and (to_date(top) - to_date(start)).days <= BATCH_MAX_DAYS:
+            out[(op, start)] = top
+    return out
+
+
+def version_end_caps(route_services: dict[str, set[str]], cal: dict, exc: dict[str, dict[int, int]],
+                     counts: dict | None = None, journeys: dict | None = None,
+                     route_operator: dict[str, str] | None = None,
+                     notes: list[str] | None = None,
+                     route_names: dict[str, str] | None = None) -> dict[tuple[str, str], Blocks]:
+    """(route_id, service_id) -> periods that service must not run on that route.
+
+    `route_services` maps each route to the services its trips use; `counts`
+    and `journeys` give each (route, service)'s trip count and set of
+    (stops, start time) (used to tell add-ons from replacements);
+    `route_operator` maps routes to operators (used for lines dropped from
+    their service's next version). Only open-ended versions are cut:
+      * from a later open-ended replacement onwards, for good;
+      * during a later operator-bounded replacement only (it resumes after).
+    """
+    notes = notes if notes is not None else []
+    name = (lambda r: (route_names or {}).get(r, r))
+    blocks: dict[tuple[str, str], Blocks] = {}
+    cut_at: dict[tuple[str, int], tuple[int | None, bool]] = {}
+    orphans = []  # (route, start): the route's last version, open-ended, with nothing after it
+    all_versions = {}
+    for route, sids in route_services.items():
+        versions = all_versions[route] = route_versions(sids, cal, exc)
+        starts = sorted(versions)
+        for i, start in enumerate(starts):
+            if not versions[start]["open"]:
+                continue
+            got: list[tuple[int, int, int]] = []
+            cut_at[(route, start)] = (None, i > 0)
+            later = starts[i + 1:]
+            for j, w in enumerate(later):
+                upto = shift(later[j + 1], -1) if j + 1 < len(later) else FOREVER
+                upto = min(upto, shift(w, COMPARE_DAYS - 1))
+                if concurrent(route, versions[start]["sids"], versions[w]["sids"], w, upto,
+                              cal, exc, counts, journeys):
+                    notes.append(f"route {name(route)}: version from {w} runs alongside the one from {start}")
                     continue
-                start = own[-1]
-            later = [d for d in starts if d > start]
-            if later:
-                caps[(route, s)] = shift(later[0], -1)
-    return caps
+                if versions[w]["open"]:
+                    got.append((w, FOREVER, ALL_DAYS))
+                    cut_at[(route, start)] = (w, i > 0)
+                    break
+                got.append((w, versions[w]["end"], ALL_DAYS))
+            if not later:
+                orphans.append((route, start))
+            if got:
+                _assign(blocks, route, versions[start]["sids"], cal, tuple(got))
+    successors = batch_successors(cut_at, route_operator or {})
+    for route, start in orphans:
+        nxt = successors.get(((route_operator or {}).get(route), start))
+        if nxt:
+            notes.append(f"route {name(route)}: missing from its operator's version from {nxt}; "
+                         f"version from {start} ends {shift(nxt, -1)}")
+            _assign(blocks, route, all_versions[route][start]["sids"], cal, ((nxt, FOREVER, ALL_DAYS),))
+    return blocks
+
+
+def _assign(blocks: dict, route: str, sids: set[str], cal: dict, periods: Blocks) -> None:
+    for s in sids:
+        if s in cal and not open_ended(cal[s]):
+            continue  # the operator's own end date stands
+        blocks[(route, s)] = merge_blocks(blocks.get((route, s), ()), periods)
 
 
 def date_list_caps(route_services: dict[str, set[str]], cal: dict, exc: dict[str, dict[int, int]],
-                   journeys: dict[tuple[str, str], set]) -> dict[tuple[str, str], int]:
-    """Cut-offs for date-list services replaced by a newer date list on the same route.
+                   journeys: dict[tuple[str, str], set]) -> dict[tuple[str, str], Blocks]:
+    """Blocked days for date-list services overlapped by a newer date list on the same route.
 
     Routes that run only on listed dates (school buses) have no calendar
-    versions to go by. A newer list replaces an older one when it repeats the
-    older one's journeys (`journeys[(route, service)]` = set of (stops, start
-    time)) and lists some of the same days; the older list then ends the day
-    before the newer one starts.
+    versions to go by. A newer list takes over from an older one when it
+    repeats some of the older one's journeys (`journeys[(route, service)]` =
+    set of (stops, start time)) and lists some of the same days. The older list
+    then stops running between the newer list's first and last dates, on the
+    weekdays the newer list runs; its dates outside that span are kept (a
+    short list, such as exam week, does not end the term's list).
     """
-    caps = {}
+    out: dict[tuple[str, str], Blocks] = {}
     for route, sids in route_services.items():
         lists = {s: sorted(d for d, t in exc.get(s, {}).items() if t == 1) for s in sids if s not in cal}
         lists = {s: d for s, d in lists.items() if d}
         for old, old_days in lists.items():
             for new, new_days in lists.items():
-                first = new_days[0]
+                first, last = new_days[0], new_days[-1]
                 if first <= old_days[0] or not journeys.get((route, old), set()) & journeys.get((route, new), set()):
                     continue
                 if {d for d in old_days if d >= first} & set(new_days):
-                    caps[(route, old)] = min(caps.get((route, old), 99991231), shift(first, -1))
-    return caps
+                    mask = 0
+                    for d in new_days:
+                        mask |= 1 << to_date(d).weekday()
+                    out[(route, old)] = merge_blocks(out.get((route, old), ()), ((first, last, mask),))
+    return out
+
+
+def service_rows(c: dict | None, e: dict[int, int], blocks: Blocks, since: int,
+                 protected: set[int]) -> tuple[int, int, dict[int, int]]:
+    """(start, end, {date: exception type}) to store for a service with blocked periods.
+
+    A cut-off on every weekday to the end becomes the end date; exceptions on
+    blocked days are dropped, and other blocked days the calendar would run on
+    become removals. `protected` dates (added by the calendar fix) are kept.
+    """
+    start, end = (int(c["start_date"]), int(c["end_date"])) if c else (0, 0)
+    cut = min((lo for lo, hi, mask in blocks if hi == FOREVER and mask == ALL_DAYS), default=None)
+    if c and cut is not None:
+        end = min(end, shift(cut, -1))
+    rows = {d: ty for d, ty in e.items() if d >= since and (d in protected or not is_blocked(blocks, d))}
+    for lo, hi, mask in blocks:
+        day = max(lo, start, since)
+        while c and day <= min(hi, end):
+            if day not in rows and day not in protected and mask >> to_date(day).weekday() & 1 \
+                    and runs_on(c, {}, day):
+                rows[day] = 2
+            day = shift(day, 1)
+    return start, end, rows
 
 
 # --- build ----------------------------------------------------------------
@@ -491,23 +692,30 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
     route_services = defaultdict(set)
     for t in cand_trips.values():
         route_services[t["route_id"]].add(t["service_id"])
-    caps = version_end_caps(route_services, cal, exc)
     journeys = defaultdict(set)  # (route, service) -> {(stops, start time)}
+    counts = defaultdict(int)     # (route, service) -> trips in the area
     for tid, rows in trips.items():
         t = cand_trips[tid]
         journeys[(t["route_id"], t["service_id"])].add((tuple(s for _, s, *_ in rows), rows[0][3]))
-    for key, cap in date_list_caps(route_services, cal, exc, journeys).items():
-        caps.setdefault(key, cap)
+        counts[(t["route_id"], t["service_id"])] += 1
+    version_notes: list[str] = []
+    blocked = version_end_caps(route_services, cal, exc, counts, journeys,
+                               {r: v[1] for r, v in routes.items()}, version_notes,
+                               {r: f"{v[2]} ({r})" for r, v in routes.items()})
+    for note in version_notes:
+        log(f"  timetable versions: {note}")
+    for key, extra in date_list_caps(route_services, cal, exc, journeys).items():
+        blocked[key] = merge_blocks(blocked.get(key, ()), extra)
     # Dates the calendar fix added (New Year's Eve copied from Christmas Eve) survive a cut-off:
     # BODS dropped the newer Christmas version's own New Year's Eve, so these are the only ones.
     protected = {(gid, day) for gid, day, _, new in cal_changes if new == 1}
 
-    def service_key(t: dict) -> tuple[str, int]:  # (gtfs service, last day on this route; 0 = as given)
-        return t["service_id"], caps.get((t["route_id"], t["service_id"]), 0)
+    def service_key(t: dict) -> tuple[str, Blocks]:  # (gtfs service, blocked periods on this route)
+        return t["service_id"], blocked.get((t["route_id"], t["service_id"]), ())
 
     service_ids = {k: i for i, k in enumerate(sorted({service_key(cand_trips[t]) for t in trips}), 1)}
-    log(f"superseded timetable versions cut short: {len({r for r, _ in caps})} routes, "
-        f"{sum(1 for _, cap in service_ids if cap)} services")
+    log(f"superseded timetable versions cut short: {len({r for r, _ in blocked})} routes, "
+        f"{sum(1 for _, b in service_ids if b)} services")
     used_gids = {gid for gid, _ in service_ids}
     kind = {1: "runs", 2: "removed", None: "nothing"}
     fixes = defaultdict(int)
@@ -552,16 +760,14 @@ def build(gtfs_path: str, naptan_path: str | None, out_path: str, nocs, bbox, to
                           lat, lon, 1 if in_bbox(lat, lon, bbox) else 0))
     db.executemany("INSERT INTO stops VALUES (?,?,?,?,?,?,?,?,?,?)", stop_rows)
 
-    days_cols = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-    for (gid, cap), sid in service_ids.items():
+    for (gid, blocks), sid in service_ids.items():
         c = cal.get(gid)
-        days = sum(1 << i for i, d in enumerate(days_cols) if c and c[d] == "1")
-        end = min(int(c["end_date"]), cap) if c and cap else int(c["end_date"]) if c else 0
-        db.execute("INSERT INTO services VALUES (?,?,?,?)",
-                   (sid, days, int(c["start_date"]) if c else 0, end))
+        days = sum(1 << i for i, d in enumerate(DAY_COLS) if c and c[d] == "1")
+        start, end, rows = service_rows(c, exc.get(gid, {}), blocks, since_i,
+                                        {d for g, d in protected if g == gid})
+        db.execute("INSERT INTO services VALUES (?,?,?,?)", (sid, days, start, end))
         db.executemany("INSERT OR REPLACE INTO service_exceptions VALUES (?,?,?)",
-                       [(sid, d, ty) for d, ty in exc.get(gid, {}).items()
-                        if d >= since_i and (not cap or d <= cap or (gid, d) in protected)])
+                       [(sid, d, ty) for d, ty in sorted(rows.items())])
 
     db.executemany("INSERT INTO shapes VALUES (?,?)",
                    [(sid, b"".join(struct.pack("<ii", round(la * 1e5), round(lo * 1e5)) for la, lo in pts))

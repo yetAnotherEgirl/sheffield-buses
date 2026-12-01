@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_db import (date_list_caps, fix_bods_calendar, project_stops, shift, simplify,  # noqa: E402
-                      version_end_caps)
+from build_db import (ALL_DAYS, DAY_COLS, FOREVER, date_list_caps, fix_bods_calendar,  # noqa: E402
+                      project_stops, service_rows, shift, simplify, version_end_caps)
 from check_db import look_ahead  # noqa: E402
 
 DB_PATH = os.environ.get("TIMETABLE_DB")
@@ -166,8 +166,22 @@ def test_look_ahead_flags_empty_days_and_duplicates():
     assert rows[dt.date(2026, 12, 10)]["problems"] == ["FSYO: no trips on route 7"]
 
 
-def _cal(start: str, end: str) -> dict:
-    return {"start_date": start, "end_date": end}
+def _cal(start: str, end: str, days: str = "1111111") -> dict:
+    return {"start_date": start, "end_date": end, **dict(zip(DAY_COLS, days))}
+
+
+def _runs(cal: dict, exc: dict, blocks: dict, route: str, sid: str, day: int, since: int = 20261130) -> bool:
+    """Whether the app would run `sid` on `route` on `day`, after build() applied the blocked periods."""
+    c = cal.get(sid)
+    start, end, rows = service_rows(c, exc.get(sid, {}), blocks.get((route, sid), ()), since, set())
+    t = rows.get(day)
+    if t is not None:
+        return t == 1
+    return bool(c) and c[DAY_COLS[dt.date(day // 10000, day // 100 % 100, day % 100).weekday()]] == "1" \
+        and start <= day <= end
+
+
+CUT = lambda day: ((day, FOREVER, ALL_DAYS),)  # noqa: E731  (blocked from `day` for good)
 
 
 def test_open_ended_versions_end_when_the_next_one_starts():
@@ -177,12 +191,120 @@ def test_open_ended_versions_end_when_the_next_one_starts():
            "fixed": _cal("20261127", "20261218")}     # operator's own end date: left alone
     exc = {"xmas_days": {20261221: 1, 20261222: 1}}   # Christmas weekdays as a date list
     caps = version_end_caps({"r": {"term", "xmas", "jan", "fixed", "xmas_days"}}, cal, exc)
-    assert caps == {("r", "term"): 20261219, ("r", "xmas"): 20270102, ("r", "xmas_days"): 20270102}
+    assert caps == {("r", "term"): CUT(20261220), ("r", "xmas"): CUT(20270103), ("r", "xmas_days"): CUT(20270103)}
+    assert _runs(cal, exc, caps, "r", "term", 20261218) and not _runs(cal, exc, caps, "r", "term", 20261221)
 
 
 def test_versions_only_compete_within_a_route():
     cal = {"a": _cal("20261127", "20270827"), "b": _cal("20270103", "20271003")}
     assert version_end_caps({"r1": {"a"}, "r2": {"b"}}, cal, {}) == {}
+
+
+def _first_like_operator(n_peers: int = 10):
+    """Peers have term (22 Nov), Christmas (20 and 27 Dec) and new term (3 Jan) versions."""
+    cal = {"term": _cal("20261127", "20270827"), "xmas_sat": _cal("20261220", "20270920", "0000010"),
+           "nyd_fri": _cal("20261227", "20270927", "0000100"), "jan": _cal("20270103", "20271003")}
+    rs = {f"peer{i}": {"term", "xmas_sat", "nyd_fri", "jan"} for i in range(n_peers)}
+    return cal, rs
+
+
+def test_line_dropped_from_its_services_next_version_ends_with_the_others():
+    # Bug 5: 20A ran only in the Christmas versions of service 20; 1 only on New Year's Day.
+    # Neither has a 3 Jan version of its own, so nothing on their routes ended the 27 Dec version.
+    cal, rs = _first_like_operator()
+    rs["20A"] = {"xmas_sat", "nyd_fri"}
+    rs["1"] = {"nyd_fri"}
+    ops = {r: "FSYO" for r in rs}
+    notes = []
+    caps = version_end_caps(rs, cal, {}, route_operator=ops, notes=notes)
+    assert caps[("peer0", "nyd_fri")] == CUT(20270103)
+    assert caps[("20A", "xmas_sat")] == CUT(20261227)
+    assert caps[("20A", "nyd_fri")] == CUT(20270103)
+    assert caps[("1", "nyd_fri")] == CUT(20270103)
+    assert not _runs(cal, {}, caps, "1", "nyd_fri", 20270108)  # not every Friday until September
+    assert len(notes) == 2
+    # Without knowing the operator, nothing is inferred (and the 27 Dec version runs on).
+    assert ("1", "nyd_fri") not in version_end_caps(rs, cal, {})
+
+
+def test_operator_versions_do_not_end_lines_unchanged_since_the_base_timetable():
+    cal, rs = _first_like_operator()
+    rs["unchanged"] = {"term"}  # in no later version: TXC keeps it running
+    caps = version_end_caps(rs, cal, {}, route_operator={r: "FSYO" for r in rs})
+    assert ("unchanged", "term") not in caps
+
+
+def test_operator_versions_only_end_short_lived_versions():
+    cal = {"spring": _cal("20270103", "20271003"), "summer": _cal("20270601", "20280301")}
+    rs = {f"peer{i}": {"term", "spring", "summer"} for i in range(5)}
+    cal["term"] = _cal("20261127", "20270827")
+    rs["new_route"] = {"spring"}  # a line from 3 Jan missing from the June version: months later, kept
+    caps = version_end_caps(rs, cal, {}, route_operator={r: "FSYO" for r in rs})
+    assert caps[("peer0", "spring")] == CUT(20270601)
+    assert ("new_route", "spring") not in caps
+
+
+def test_operator_versions_need_agreement():
+    cal, rs = _first_like_operator(n_peers=2)
+    cal["feb"] = _cal("20270201", "20271101")
+    rs.update({f"other{i}": {"term", "xmas_sat", "nyd_fri", "feb"} for i in range(2)})
+    rs["1"] = {"nyd_fri"}  # half the routes moved on 3 Jan, half on 1 Feb: no clear next version
+    caps = version_end_caps(rs, cal, {}, route_operator={r: "FSYO" for r in rs})
+    assert ("1", "nyd_fri") not in caps
+
+
+def test_bounded_later_version_only_suppresses_its_own_period():
+    # Bug 6: TXC resumes the base timetable after a newer version with an end date.
+    cal = {"base": _cal("20261127", "20270827"), "xmas": _cal("20261220", "20270102")}
+    caps = version_end_caps({"r": {"base", "xmas"}}, cal, {})
+    assert caps == {("r", "base"): ((20261220, 20270102, ALL_DAYS),)}
+    assert _runs(cal, {}, caps, "r", "base", 20261219)
+    assert not any(_runs(cal, {}, caps, "r", "base", shift(20261220, k)) for k in range(14))
+    assert _runs(cal, {}, caps, "r", "base", 20270103) and _runs(cal, {}, caps, "r", "base", 20270604)
+    # A later open-ended version still ends it for good.
+    cal["jan"] = _cal("20270110", "20271010")
+    caps = version_end_caps({"r": {"base", "xmas", "jan"}}, cal, {})
+    assert caps[("r", "base")] == ((20261220, 20270102, ALL_DAYS), (20270110, FOREVER, ALL_DAYS))
+    assert _runs(cal, {}, caps, "r", "base", 20270105) and not _runs(cal, {}, caps, "r", "base", 20270111)
+
+
+def test_protected_dates_survive_blocked_periods():
+    cal = {"base": _cal("20261127", "20270827")}
+    start, end, rows = service_rows(cal["base"], {20261231: 1, 20261225: 2}, ((20261220, 20270102, ALL_DAYS),),
+                                    20261130, {20261231})
+    assert (start, end) == (20261127, 20270827)
+    assert rows[20261231] == 1 and rows[20261225] == 2 and rows[20261221] == 2 and 20270103 not in rows
+
+
+def _journeys(route: str, sid: str, n: int, first: int = 6 * 3600, step: int = 1800, stops=("a", "b")):
+    return {(route, sid): {(stops, first + step * k) for k in range(n)}}
+
+
+def test_concurrent_add_on_does_not_cut_the_main_timetable():
+    # Bug 7: new school-day extras from 4 Jan, published as a separate open-ended service.
+    cal = {"base": _cal("20261127", "20270827"), "extras": _cal("20270104", "20271004", "1111100")}
+    j = {**_journeys("r", "base", 34), **_journeys("r", "extras", 3, first=8 * 3600 + 900, stops=("a", "s", "b"))}
+    counts = {k: len(v) for k, v in j.items()}
+    notes = []
+    caps = version_end_caps({"r": {"base", "extras"}}, cal, {}, counts, j, notes=notes)
+    assert caps == {} and "alongside" in notes[0]
+
+
+def test_replacement_still_cuts_with_journey_data():
+    cal = {"base": _cal("20261127", "20270827"), "new": _cal("20270104", "20271004")}
+    # Same journeys (the usual case) ...
+    j = {**_journeys("r", "base", 34), **_journeys("r", "new", 34)}
+    counts = {k: len(v) for k, v in j.items()}
+    assert version_end_caps({"r": {"base", "new"}}, cal, {}, counts, j) == {("r", "base"): CUT(20270104)}
+    # ... or every journey retimed, but a comparable service level.
+    j = {**_journeys("r", "base", 34), **_journeys("r", "new", 30, first=6 * 3600 + 600, step=2000)}
+    counts = {k: len(v) for k, v in j.items()}
+    assert version_end_caps({"r": {"base", "new"}}, cal, {}, counts, j) == {("r", "base"): CUT(20270104)}
+    # A one-day special on other days (First's Christmas versions of 20A) is a replacement too.
+    cal = {"sat": _cal("20261220", "20270920", "0000010"), "fri": _cal("20261227", "20270927", "0000100")}
+    j = {**_journeys("r", "sat", 12), **_journeys("r", "fri", 11, first=7 * 3600)}
+    counts = {k: len(v) for k, v in j.items()}
+    assert version_end_caps({"r": {"sat", "fri"}}, cal, {}, counts, j) == {("r", "sat"): CUT(20261227)}
 
 
 def test_newer_school_date_list_replaces_the_older_one():
@@ -193,7 +315,22 @@ def test_newer_school_date_list_replaces_the_older_one():
            "new_mon_thu": {20270104: 1, 20270105: 1},
            "other": {20270104: 1}}               # different journeys: not a replacement
     caps = date_list_caps({"r": set(exc)}, {}, exc, j)
-    assert caps == {("r", "old_mon_thu"): 20270103}  # Fridays share no days with it, so they stay
+    assert caps == {("r", "old_mon_thu"): ((20270104, 20270105, 0b11),)}  # Fridays share no days, so they stay
+    assert not _runs({}, exc, caps, "r", "old_mon_thu", 20270104)
+    assert _runs({}, exc, caps, "r", "old_mon_thu", 20261130)
+
+
+def test_short_school_list_only_replaces_its_own_days():
+    # Bug 8: an exam-week list sharing journeys with the term list must not end the term.
+    term = {d: 1 for d in _weekdays("2027-01-04", "2027-03-26")}
+    exams = {d: 1 for d in _weekdays("2027-02-01", "2027-02-05") if d != 20270203}
+    exc = {"term": term, "exams": exams}
+    j = {("r", "term"): {(("s1", "s2"), 27000), (("s2", "s1"), 55000)}, ("r", "exams"): {(("s1", "s2"), 27000)}}
+    caps = date_list_caps({"r": {"term", "exams"}}, {}, exc, j)
+    assert caps == {("r", "term"): ((20270201, 20270205, 0b11011),)}
+    assert not _runs({}, exc, caps, "r", "term", 20270201)
+    assert _runs({}, exc, caps, "r", "term", 20270203)  # not an exam-week weekday: term list stands
+    assert _runs({}, exc, caps, "r", "term", 20270208) and _runs({}, exc, caps, "r", "term", 20270326)
 
 
 # --- built database --------------------------------------------------------
