@@ -60,16 +60,24 @@ class StopBoard extends ChangeNotifier {
   DateTime _lastTimetableLoad = DateTime(2000);
 
   Future<void> start() async {
-    routes = await db.routesForStop(stop.id);
-    _stopBounds = _bounds = await db.upstreamBounds(stop.id);
-    await _loadTimetable();
+    try {
+      routes = await db.routesForStop(stop.id);
+      _stopBounds = _bounds = await db.upstreamBounds(stop.id);
+      await _loadTimetable();
+    } catch (e) {
+      // The board is replaced when a new timetable is swapped in, so a
+      // board that has been disposed may find its database closed.
+      if (_disposed) return;
+      debugPrint('stop board load failed: $e');
+    }
+    if (_disposed) return;
     loaded = true;
     _notify();
     if (bods != null) {
       liveStatus = LiveStatus.loading;
       _notify();
       await refresh();
-      _schedule();
+      if (!_disposed && !_paused) _schedule();
     }
   }
 
